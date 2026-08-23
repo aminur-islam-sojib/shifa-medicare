@@ -21,7 +21,7 @@ import { Button } from "@/shared/ui/button";
 import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
 import { Separator } from "@/shared/ui/separator";
-import { Card, CardContent } from "@/shared/ui/card";
+import { CardWithNoPadding, CardContent } from "@/shared/ui/card";
 import { Avatar, AvatarFallback, AvatarImage } from "@/shared/ui/avatar";
 
 import Logo from "@/shared/components/Navigation/Shared/Logo/Logo";
@@ -93,7 +93,7 @@ export default function RegisterPage() {
     <PageTransition>
       <div className="min-h-screen w-full bg-slate-50/50 flex items-center justify-center p-0 sm:p-4 md:p-8 lg:p-12">
         {/* Responsive Container */}
-        <Card className="w-full max-w-275 border-none shadow-2xl rounded-none sm:rounded-[2rem] overflow-hidden bg-white">
+        <CardWithNoPadding className="w-full max-w-275 border-none shadow-2xl rounded-none sm:rounded-[2rem] overflow-hidden bg-white">
           <CardContent className="p-0 flex flex-col md:flex-row min-h-150 lg:min-h-175">
             {/* Left Section: Info Panel */}
             <div className="hidden md:flex flex-1 flex-col justify-between p-12 bg-primary text-primary-foreground relative">
@@ -309,7 +309,7 @@ export default function RegisterPage() {
               </div>
             </div>
           </CardContent>
-        </Card>
+        </CardWithNoPadding>
       </div>
     </PageTransition>
   );

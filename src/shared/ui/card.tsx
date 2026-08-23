@@ -14,6 +14,19 @@ function Card({ className, ...props }: React.ComponentProps<"div">) {
   );
 }
 
+function CardWithNoPadding({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div
+      data-slot="card"
+      className={cn(
+        "flex flex-col rounded-xl border bg-card py-0 text-card-foreground shadow-sm",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
 function CardHeader({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
@@ -89,6 +102,7 @@ export {
   CardDescription,
   CardContent,
   CardWithPadding,
+  CardWithNoPadding,
 };
 
 // CardWithPadding: Card with extra padding (px-8 py-8)

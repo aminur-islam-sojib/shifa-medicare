@@ -20,7 +20,7 @@ import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
 import { Separator } from "@/shared/ui/separator";
 import { Alert, AlertDescription } from "@/shared/ui/alert";
-import { Card, CardContent } from "@/shared/ui/card";
+import { CardWithNoPadding, CardContent } from "@/shared/ui/card";
 import Logo from "@/shared/components/Navigation/Shared/Logo/Logo";
 import GoogleLoginButton from "@/modules/auth/components/GoogleLoginButton";
 import PageTransition from "@/shared/ui/PageTransition";
@@ -66,7 +66,33 @@ const Login = () => {
     }
     router.push(callbackUrl);
   };
+const handleQuickLogin = async (demoEmail , demoPassword ) => {
+  if (lockTimeLeft) return;
 
+  setLoading(true);
+  setAuthError(null);
+
+  const result = await signIn("credentials", {
+    email: demoEmail,
+    password: demoPassword,
+    redirect: false,
+  });
+
+  setLoading(false);
+
+  if (result?.error) {
+    try {
+      const parsed = JSON.parse(result.error);
+      setAuthError(parsed);
+    } catch {
+      setAuthError({ code: "INVALID_CREDENTIALS" });
+    }
+
+    return;
+  }
+
+  router.push(callbackUrl);
+};
   // Countdown Effect
   useEffect(() => {
     if (!lockTimeLeft) return;
@@ -88,7 +114,7 @@ const Login = () => {
     <PageTransition>
       <div className="min-h-screen w-full bg-slate-50/50 flex flex-col items-center justify-center p-0 sm:p-4 md:p-8 lg:p-6">
         {/* Container Card - Responsive Widths */}
-        <Card className="w-full max-w-275 border-none shadow-xl sm:border sm:shadow-sm md:shadow-2xl rounded-none sm:rounded-3xl overflow-hidden bg-white">
+        <CardWithNoPadding className="w-full max-w-275 border-none shadow-xl sm:border sm:shadow-sm md:shadow-2xl rounded-none sm:rounded-3xl overflow-hidden bg-white">
           <CardContent className="p-0 flex flex-col md:flex-row min-h-150 lg:min-h-175">
             {/* Left Side: Professional Branding - Hidden on Mobile, Flex on Desktop */}
             <div className="hidden md:flex flex-1 flex-col justify-between p-8 lg:p-8 bg-primary text-primary-foreground relative">
@@ -302,7 +328,84 @@ const Login = () => {
                 </div>
 
                 <GoogleLoginButton className="h-12 border-slate-200 hover:bg-slate-50 transition-colors" />
+{/* Quick Demo Access */}
+<div className="space-y-3 pt-2">
+  <div className="flex items-center gap-3">
+    <Separator className="flex-1" />
+    <span className="text-xs uppercase font-bold tracking-wider text-slate-400">
+      Quick Demo Access
+    </span>
+    <Separator className="flex-1" />
+  </div>
 
+  <p className="text-center text-xs text-slate-500">
+    Explore the platform with a demo account
+  </p>
+
+  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+    <Button
+      type="button"
+      variant="outline"
+      disabled={loading || !!lockTimeLeft}
+      onClick={() =>
+        handleQuickLogin(
+          "patient@email.com",
+          "Doctor.12"
+        )
+      }
+      className="h-11 rounded-xl font-semibold"
+    >
+      Login as Patient
+    </Button>
+
+    <Button
+      type="button"
+      variant="outline"
+      disabled={loading || !!lockTimeLeft}
+      onClick={() =>
+        handleQuickLogin(
+          "doctor@email.com",
+          "Doctor.12"
+        )
+      }
+      className="h-11 rounded-xl font-semibold"
+    >
+      <Stethoscope className="mr-2 h-4 w-4" />
+      Login as Doctor
+    </Button>
+
+    <Button
+      type="button"
+      variant="outline"
+      disabled={loading || !!lockTimeLeft}
+      onClick={() =>
+        handleQuickLogin(
+          "ambulacnce.provider@mail.com",
+          "Doctor.12"
+        )
+      }
+      className="h-11 rounded-xl font-semibold"
+    >
+       Ambulance Provider
+    </Button>
+
+    <Button
+      type="button"
+      variant="outline"
+      disabled={loading || !!lockTimeLeft}
+      onClick={() =>
+        handleQuickLogin(
+          "admin@mail.com",
+          "Admin.12"
+        )
+      }
+      className="h-11 rounded-xl font-semibold"
+    >
+      <ShieldCheck className="mr-2 h-4 w-4" />
+      Login as Admin
+    </Button>
+  </div>
+</div>
                 <p className="text-center text-slate-500 text-sm">
                   New to SHIFA?{" "}
                   <Link
@@ -315,7 +418,7 @@ const Login = () => {
               </div>
             </div>
           </CardContent>
-        </Card>
+        </CardWithNoPadding>
 
         {/* Footer for Mobile - only visible when not md */}
         <p className="md:hidden mt-8 text-slate-400 text-xs text-center font-medium">
