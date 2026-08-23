@@ -6,6 +6,9 @@ import {
   getPastPatientsForDoctor,
 } from "@/modules/patient/patients.doctor.service";
 
+export const dynamic = "force-dynamic";
+
+
 function serializeDate(value?: string | Date | null) {
   if (!value) return undefined;
   const parsed = value instanceof Date ? value : new Date(value);

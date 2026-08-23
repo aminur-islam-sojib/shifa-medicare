@@ -4,6 +4,9 @@ import { CardContent, CardHeader, CardTitle, Card } from "@/components/ui/card";
 import AdminAnalyticsCharts from "./_components/AdminAnalyticsCharts";
 import { getAdminOverviewAnalytics } from "@/modules/admin/analytics/analytics.service";
 
+export const dynamic = "force-dynamic";
+
+
 const adminModules = [
   {
     title: "Doctors",

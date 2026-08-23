@@ -11,6 +11,8 @@ import { Badge } from "@/shared/ui/badge";
 import Link from "next/link";
 import { getPaymentTransactionDetails } from "@/modules/payment/payment.service";
 
+export const dynamic = "force-dynamic";
+
 const Success = async ({
   params,
 }: {

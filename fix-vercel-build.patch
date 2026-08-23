@@ -1,0 +1,81 @@
+diff --git a/package.json b/package.json
+index eab8016..130b953 100644
+--- a/package.json
++++ b/package.json
+@@ -4,7 +4,7 @@
+   "private": true,
+   "scripts": {
+     "dev": "next dev",
+-    "build": "yarn verify:imports && next build",
++    "build": "npm run verify:imports && next build",
+     "build:raw": "next build",
+     "verify:imports": "node scripts/verify-imports.mjs",
+     "repair:ambulance-geo": "node scripts/repair-ambulance-geo-index.mjs",
+diff --git a/src/app/(protected)/dashboard/admin/page.tsx b/src/app/(protected)/dashboard/admin/page.tsx
+index bf6df18..9fcc37f 100644
+--- a/src/app/(protected)/dashboard/admin/page.tsx
++++ b/src/app/(protected)/dashboard/admin/page.tsx
+@@ -4,6 +4,9 @@ import { CardContent, CardHeader, CardTitle, Card } from "@/components/ui/card";
+ import AdminAnalyticsCharts from "./_components/AdminAnalyticsCharts";
+ import { getAdminOverviewAnalytics } from "@/modules/admin/analytics/analytics.service";
+ 
++export const dynamic = "force-dynamic";
++
++
+ const adminModules = [
+   {
+     title: "Doctors",
+diff --git a/src/app/(protected)/dashboard/admin/reports/page.tsx b/src/app/(protected)/dashboard/admin/reports/page.tsx
+index e588bb4..87a3ea5 100644
+--- a/src/app/(protected)/dashboard/admin/reports/page.tsx
++++ b/src/app/(protected)/dashboard/admin/reports/page.tsx
+@@ -1,6 +1,9 @@
+ import AdminReportsClient from "@/modules/admin/components/reports/AdminReportsClient";
+ import { getAdminReportsDashboardAction } from "@/modules/admin/services/reports-admin.action";
+ 
++export const dynamic = "force-dynamic";
++
++
+ export default async function AdminReportsPage() {
+   const initialResult = await getAdminReportsDashboardAction("mtd");
+ 
+diff --git a/src/app/(protected)/dashboard/doctor/patients/page.tsx b/src/app/(protected)/dashboard/doctor/patients/page.tsx
+index b3c7291..bca6a6b 100644
+--- a/src/app/(protected)/dashboard/doctor/patients/page.tsx
++++ b/src/app/(protected)/dashboard/doctor/patients/page.tsx
+@@ -6,6 +6,9 @@ import {
+   getPastPatientsForDoctor,
+ } from "@/modules/patient/patients.doctor.service";
+ 
++export const dynamic = "force-dynamic";
++
++
+ function serializeDate(value?: string | Date | null) {
+   if (!value) return undefined;
+   const parsed = value instanceof Date ? value : new Date(value);
+diff --git a/src/app/(protected)/dashboard/payment/success/[tran_id]/page.tsx b/src/app/(protected)/dashboard/payment/success/[tran_id]/page.tsx
+index cd4389e..b25de0a 100644
+--- a/src/app/(protected)/dashboard/payment/success/[tran_id]/page.tsx
++++ b/src/app/(protected)/dashboard/payment/success/[tran_id]/page.tsx
+@@ -11,6 +11,8 @@ import { Badge } from "@/shared/ui/badge";
+ import Link from "next/link";
+ import { getPaymentTransactionDetails } from "@/modules/payment/payment.service";
+ 
++export const dynamic = "force-dynamic";
++
+ const Success = async ({
+   params,
+ }: {
+diff --git a/src/app/(public)/payment/success/[tran_id]/page.tsx b/src/app/(public)/payment/success/[tran_id]/page.tsx
+index cd4389e..b25de0a 100644
+--- a/src/app/(public)/payment/success/[tran_id]/page.tsx
++++ b/src/app/(public)/payment/success/[tran_id]/page.tsx
+@@ -11,6 +11,8 @@ import { Badge } from "@/shared/ui/badge";
+ import Link from "next/link";
+ import { getPaymentTransactionDetails } from "@/modules/payment/payment.service";
+ 
++export const dynamic = "force-dynamic";
++
+ const Success = async ({
+   params,
+ }: {

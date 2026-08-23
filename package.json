@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "yarn verify:imports && next build",
+    "build": "npm run verify:imports && next build",
     "build:raw": "next build",
     "verify:imports": "node scripts/verify-imports.mjs",
     "repair:ambulance-geo": "node scripts/repair-ambulance-geo-index.mjs",
