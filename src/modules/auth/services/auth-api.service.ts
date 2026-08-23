@@ -19,6 +19,20 @@ const registerSchema = z.object({
   role: z.enum(["patient", "doctor"]).default("patient"),
 });
 
+const loginSchema = z.object({
+  email: z.string().trim().email(),
+  password: z.string().min(1),
+});
+
+const forgotPasswordSchema = z.object({
+  email: z.string().trim().email(),
+});
+
+const resetPasswordSchema = z.object({
+  token: z.string().min(1),
+  newPassword: z.string().min(6),
+});
+
 const verifySchema = z.object({
   email: z.string().trim().email(),
   otp: z
@@ -28,7 +42,20 @@ const verifySchema = z.object({
 });
 
 export async function handleLoginRequest(req: Request) {
-  const { email, password } = await req.json();
+  let email: string;
+  let password: string;
+
+  try {
+    const body = await req.json();
+    const parsed = loginSchema.parse(body);
+    email = parsed.email.toLowerCase();
+    password = parsed.password;
+  } catch (error: any) {
+    return NextResponse.json(
+      { message: "Invalid credentials" },
+      { status: 400 },
+    );
+  }
 
   const usersCollection = await dbConnect(collections.USERS);
   const user = await usersCollection.findOne({ email });
@@ -169,7 +196,9 @@ export async function handleRegisterRequest(req: Request) {
 
 export async function handleForgotPasswordRequest(req: Request) {
   try {
-    const { email } = await req.json();
+    const body = await req.json();
+    const { email: rawEmail } = forgotPasswordSchema.parse(body);
+    const email = rawEmail.toLowerCase();
     const usersCollection = await dbConnect(collections.USERS);
     const user = await usersCollection.findOne({ email });
 
@@ -216,14 +245,8 @@ export async function handleForgotPasswordRequest(req: Request) {
 
 export async function handleResetPasswordRequest(req: Request) {
   try {
-    const { token, newPassword } = await req.json();
-
-    if (!token || !newPassword) {
-      return NextResponse.json(
-        { message: "Token and new password are required." },
-        { status: 400 },
-      );
-    }
+    const body = await req.json();
+    const { token, newPassword } = resetPasswordSchema.parse(body);
 
     const usersCollection = await dbConnect(collections.USERS);
     const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
@@ -251,7 +274,14 @@ export async function handleResetPasswordRequest(req: Request) {
     );
 
     return NextResponse.json({ message: "Password successfully reset." });
-  } catch (error) {
+  } catch (error: any) {
+    if (error.name === "ZodError") {
+      return NextResponse.json(
+        { message: "Token and a password of at least 6 characters are required." },
+        { status: 400 },
+      );
+    }
+
     console.error("Reset password error:", error);
     return NextResponse.json(
       { message: "Something went wrong." },
