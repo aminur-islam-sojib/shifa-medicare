@@ -1,0 +1,28 @@
+{
+  "name": "shifa-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch --experimental-strip-types src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/index.js",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "express": "^5.1.0",
+    "mongodb": "^7.10.1",
+    "next-auth": "^4.24.13",
+    "nodemailer": "^7.0.13",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/express": "^5.0.0",
+    "@types/node": "^25.2.3",
+    "@types/nodemailer": "^8.0.2",
+    "typescript": "^5.8.3"
+  }
+}

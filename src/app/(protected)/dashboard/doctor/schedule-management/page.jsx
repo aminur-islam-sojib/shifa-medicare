@@ -1,5 +1,4 @@
-import { dbConnect, collections } from "@/infrastructure/db/dbConnect";
-import { ObjectId } from "mongodb";
+import { serverApiFetch } from "@/infrastructure/lib/server-api";
 import ScheduleManager from "./ScheduleManager";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/infrastructure/auth/auth.config";
@@ -16,16 +15,11 @@ const days = [
 
 export default async function SchedulePage() {
   const session = await getServerSession(authOptions);
-  // const doctorId = "69b64c20c5c00036c0804379";
   const doctorId = session.user.doctorId || session.user.id;
 
-  const availabilityCollection = await dbConnect(
-    collections.DOCTOR_AVAILABILITIES,
+  const { data: existing = [] } = await serverApiFetch(
+    `/api/doctors/${encodeURIComponent(doctorId)}/availability`,
   );
-
-  const existing = await availabilityCollection
-    .find({ doctorId: new ObjectId(doctorId) })
-    .toArray();
 
   const formatted = days.map((d) => {
     const found = existing.find((e) => e.dayOfWeek === d.dayOfWeek);

@@ -64,6 +64,22 @@ const nextConfig = {
       },
     ];
   },
+  async rewrites() {
+    const apiServerUrl = (
+      process.env.API_SERVER_URL || "http://127.0.0.1:4000"
+    ).replace(/\/+$/, "");
+
+    return {
+      // Fallback rewrites only run after Next.js App Router API routes
+      // (including /api/auth/[...nextauth]) and pages fail to match.
+      fallback: [
+        {
+          source: "/api/:path*",
+          destination: `${apiServerUrl}/api/:path*`,
+        },
+      ],
+    };
+  },
   webpack(config) {
     config.resolve = config.resolve || {};
     config.resolve.alias = {
