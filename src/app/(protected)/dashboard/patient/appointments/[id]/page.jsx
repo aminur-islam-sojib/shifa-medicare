@@ -6,7 +6,7 @@ import Link from "next/link";
 import AppointmentCancelButton from "@/modules/dashboard/components/Patient/AppointmentCancelButton";
 import AppointmentPayNowButton from "@/modules/dashboard/components/Patient/AppointmentPayNowButton";
 import VideoJoinButton from "@/modules/dashboard/components/Patient/VideoJoinButton";
-import { getPatientAppointmentDetails } from "@/modules/appointment/appointments.patient.service";
+import { serverApiFetch } from "@/infrastructure/lib/server-api";
 import { getDoctorProfileImage } from "@/infrastructure/lib/legacy/utils";
 import AuditTimeline from "@/modules/dashboard/components/Patient/AuditTimeline";
 
@@ -23,7 +23,9 @@ export default async function AppointmentDetailsPage({ params }) {
 
   const { id } = await params;
 
-  const appointment = await getPatientAppointmentDetails(session.user.id, id);
+  const appointment = await serverApiFetch(
+    `/api/appointments/patient/${encodeURIComponent(id)}`,
+  );
 
   if (!appointment) {
     notFound();

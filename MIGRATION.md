@@ -12,7 +12,7 @@ Goal: Move backend from Next.js route handlers/actions to Express 5 (`server/`),
   - [x] `doctors` (`server/src/modules/doctors/`, `/api/doctors`, `/api/doctors/availability`, `/api/doctors/availability/check`, `/api/doctors/become-doctor`, `/api/doctors/:doctorId/availability`, `/api/slots/:doctorId`, `/api/doctor/profile`; deleted 6 Next routes; `schedule-management/page.jsx` uses `serverApiFetch`)
   - [x] `user/profile` (`server/src/modules/user/`, `/api/users/profile`, `/api/profile`; deleted 2 Next routes)
   - [x] `auth` (`server/src/modules/auth/`, `register`, `login`, `verify-email`, `forgot-password`, `reset-password`, `google-login` 410; deleted 6 Next routes; `/api/auth/[...nextauth]` stays in web)
-  - [ ] `appointment`
+  - [x] `appointment` (`server/src/modules/appointments/`, `/api/appointments*`; deleted 7 Next appointment routes; patient/doctor appointment pages now use `serverApiFetch`)
   - [ ] `payment`
   - [ ] `video`
   - [ ] `ambulance`

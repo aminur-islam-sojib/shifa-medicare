@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/infrastructure/auth/auth.config";
-import { getPatientAppointmentsForDashboard } from "@/modules/appointment/appointments.patient.service";
+import { serverApiFetch } from "@/infrastructure/lib/server-api";
 
 function formatDateTime(dateValue) {
   const value = new Date(dateValue);
@@ -26,11 +26,8 @@ export default async function MedicalHistoryPage() {
     );
   }
 
-  const completedAppointments = await getPatientAppointmentsForDashboard(
-    session.user.id,
-    {
-      tab: "completed",
-    },
+  const completedAppointments = await serverApiFetch(
+    "/api/appointments/patient?tab=completed",
   );
 
   return (

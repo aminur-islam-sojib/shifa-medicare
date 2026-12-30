@@ -2,10 +2,7 @@ import { getServerSession } from "next-auth";
 import { authOptions } from "@/infrastructure/auth/auth.config";
 import Link from "next/link";
 import PatientAppointmentCard from "@/modules/dashboard/components/Patient/PatientAppointmentCard";
-import {
-  expirePendingAppointmentsForPatient,
-  getPatientAppointmentsForDashboard,
-} from "@/modules/appointment/appointments.patient.service";
+import { serverApiFetch } from "@/infrastructure/lib/server-api";
 
 const APPOINTMENT_TABS = [
   { key: "upcoming", label: "Upcoming" },
@@ -39,12 +36,9 @@ export default async function PatientAppointmentsPage({ searchParams }) {
       : searchParams;
   const activeTab = resolveTab(resolvedSearchParams?.tab);
 
-  await expirePendingAppointmentsForPatient(session.user.id);
-  const appointments = await getPatientAppointmentsForDashboard(
-    session.user.id,
-    {
-      tab: activeTab,
-    },
+  await serverApiFetch("/api/appointments/patient/expire", { method: "POST" });
+  const appointments = await serverApiFetch(
+    `/api/appointments/patient?tab=${encodeURIComponent(activeTab)}`,
   );
 
   return (

@@ -6,6 +6,7 @@ import { createAuthMiddleware } from "./middleware/auth.js";
 import { errorHandler, notFoundHandler } from "./middleware/error-handler.js";
 import { createRateLimiter } from "./middleware/rate-limit.js";
 import { createAuthRouter } from "./modules/auth/auth.routes.js";
+import { createAppointmentsRouter } from "./modules/appointments/appointments.routes.js";
 import { createBlogRouter } from "./modules/blog/blog.routes.js";
 import { createContactRouter } from "./modules/contact/contact.routes.js";
 import { createDoctorProfileRouter } from "./modules/doctors/doctor-profile.routes.js";
@@ -75,6 +76,7 @@ export function createApp({
   app.use("/health", createHealthRouter(env));
   app.use("/api/health", createHealthRouter(env));
   app.use("/api/auth", createAuthRouter(sendEmailFn));
+  app.use("/api/appointments", createAppointmentsRouter(auth));
   app.use("/api/blogs", createBlogRouter());
   app.use("/api/contact", createContactRouter({ auth, sendEmailFn }));
   app.use("/api/doctors", createDoctorsRouter(auth));

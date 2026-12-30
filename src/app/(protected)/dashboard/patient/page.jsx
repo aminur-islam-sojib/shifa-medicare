@@ -1,11 +1,7 @@
 import Link from "next/link";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/infrastructure/auth/auth.config";
-import {
-  expirePendingAppointmentsForPatient,
-  getPatientAppointmentCountsForDashboard,
-  getPatientAppointmentsForDashboard,
-} from "@/modules/appointment/appointments.patient.service";
+import { serverApiFetch } from "@/infrastructure/lib/server-api";
 
 function formatDateTime(dateValue) {
   const value = new Date(dateValue);
@@ -44,18 +40,12 @@ export default async function PatientOverviewPage() {
     );
   }
 
-  await expirePendingAppointmentsForPatient(session.user.id);
+  await serverApiFetch("/api/appointments/patient/expire", { method: "POST" });
   const [appointmentSummary, upcomingAppointments, completedAppointments] =
     await Promise.all([
-      getPatientAppointmentCountsForDashboard(session.user.id),
-      getPatientAppointmentsForDashboard(session.user.id, {
-        tab: "upcoming",
-        limit: 4,
-      }),
-      getPatientAppointmentsForDashboard(session.user.id, {
-        tab: "completed",
-        limit: 6,
-      }),
+      serverApiFetch("/api/appointments/patient/counts"),
+      serverApiFetch("/api/appointments/patient?tab=upcoming&limit=4"),
+      serverApiFetch("/api/appointments/patient?tab=completed&limit=6"),
     ]);
 
   const [nextAppointment] = upcomingAppointments;

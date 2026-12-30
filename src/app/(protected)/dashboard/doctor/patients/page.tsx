@@ -1,10 +1,7 @@
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/infrastructure/auth/auth.config";
 import PatientsTabs from "./PatientsTabs";
-import {
-  getActivePatientsForDoctor,
-  getPastPatientsForDoctor,
-} from "@/modules/patient/patients.doctor.service";
+import { serverApiFetch } from "@/infrastructure/lib/server-api";
 
 export const dynamic = "force-dynamic";
 
@@ -27,11 +24,11 @@ export default async function DoctorPatientsPage() {
     );
   }
 
-  //   const activePatients = await getActivePatientsForDoctor(session.user.id);
-  //   const pastPatients = await getPastPatientsForDoctor(session.user.id);
-
-  const doctorId = session.user.doctorId || session.user.id;
-  const activePatients = (await getActivePatientsForDoctor(doctorId)).map(
+  const patients = await serverApiFetch<{
+    active: any[];
+    past: any[];
+  }>("/api/appointments/doctor/patients");
+  const activePatients = patients.active.map(
     (p) => ({
       ...p,
       _id: p._id.toString(),
@@ -40,7 +37,7 @@ export default async function DoctorPatientsPage() {
       nextFollowUpAt: serializeDate(p.nextFollowUpAt) || null,
     }),
   );
-  const pastPatients = (await getPastPatientsForDoctor(doctorId)).map((p) => ({
+  const pastPatients = patients.past.map((p) => ({
     ...p,
     _id: p._id.toString(),
     lastVisit: serializeDate(p.lastVisit),
