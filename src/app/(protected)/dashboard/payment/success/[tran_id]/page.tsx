@@ -9,9 +9,27 @@ import {
 } from "@/shared/ui/card";
 import { Badge } from "@/shared/ui/badge";
 import Link from "next/link";
-import { getPaymentTransactionDetails } from "@/modules/payment/payment.service";
+import { serverApiFetch } from "@/infrastructure/lib/server-api";
 
 export const dynamic = "force-dynamic";
+
+interface PaymentTransaction {
+  appointmentId?: string;
+  paymentStatus?: string;
+  updatedAt?: string;
+  payment?: {
+    amount?: number;
+    currency?: string;
+    gateway?: string;
+    appointmentId?: string;
+    completedAt?: string;
+    initiatedAt?: string;
+  };
+  doctor?: {
+    name?: string;
+    specialization?: string;
+  };
+}
 
 const Success = async ({
   params,
@@ -19,7 +37,9 @@ const Success = async ({
   params: Promise<{ tran_id: string }>;
 }) => {
   const { tran_id } = await params;
-  const transaction = await getPaymentTransactionDetails(tran_id);
+  const transaction = await serverApiFetch<PaymentTransaction>(
+    `/api/payment/transaction/${encodeURIComponent(tran_id)}`,
+  );
 
   if (!transaction) {
     return (

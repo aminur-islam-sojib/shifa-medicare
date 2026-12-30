@@ -7,6 +7,11 @@ import { errorHandler, notFoundHandler } from "./middleware/error-handler.js";
 import { createRateLimiter } from "./middleware/rate-limit.js";
 import { createAuthRouter } from "./modules/auth/auth.routes.js";
 import { createAppointmentsRouter } from "./modules/appointments/appointments.routes.js";
+import { createPaymentRouter } from "./modules/payment/payment.routes.js";
+import { createVideoRouter } from "./modules/video/video.routes.js";
+import { createAmbulanceRouter, createAdminAmbulanceRouter } from "./modules/ambulance/ambulance.routes.js";
+import { createDoctorReportsRouter } from "./modules/doctor-reports/doctor-reports.routes.js";
+import { createAdminRouter } from "./modules/admin/admin.routes.js";
 import { createBlogRouter } from "./modules/blog/blog.routes.js";
 import { createContactRouter } from "./modules/contact/contact.routes.js";
 import { createDoctorProfileRouter } from "./modules/doctors/doctor-profile.routes.js";
@@ -48,6 +53,8 @@ export function createApp({
     }),
   );
 
+  app.use("/api/video/webhook", express.raw({ type: "*/*", limit: "1mb" }));
+
   // CORS for direct browser calls when needed (Next.js rewrites are same-origin)
   app.use((req, res, next) => {
     const origin = req.headers.origin;
@@ -77,6 +84,12 @@ export function createApp({
   app.use("/api/health", createHealthRouter(env));
   app.use("/api/auth", createAuthRouter(sendEmailFn));
   app.use("/api/appointments", createAppointmentsRouter(auth));
+  app.use("/api/payment", createPaymentRouter(auth, env));
+  app.use("/api/video", createVideoRouter(auth, env));
+  app.use("/api/ambulance", createAmbulanceRouter(auth));
+  app.use("/api/admin/ambulance", createAdminAmbulanceRouter(auth));
+  app.use("/api/doctor/reports", createDoctorReportsRouter(auth));
+  app.use("/api/admin", createAdminRouter(auth));
   app.use("/api/blogs", createBlogRouter());
   app.use("/api/contact", createContactRouter({ auth, sendEmailFn }));
   app.use("/api/doctors", createDoctorsRouter(auth));

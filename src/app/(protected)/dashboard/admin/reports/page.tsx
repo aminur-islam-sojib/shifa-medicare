@@ -1,11 +1,13 @@
 import AdminReportsClient from "@/modules/admin/components/reports/AdminReportsClient";
-import { getAdminReportsDashboardAction } from "@/modules/admin/services/reports-admin.action";
+import { serverApiFetch } from "@/infrastructure/lib/server-api";
 
 export const dynamic = "force-dynamic";
 
 
 export default async function AdminReportsPage() {
-  const initialResult = await getAdminReportsDashboardAction("mtd");
+  const initialResult = await serverApiFetch<any>(
+    "/api/admin/reports?range=mtd",
+  );
 
   return (
     <AdminReportsClient initialRange="mtd" initialResult={initialResult} />

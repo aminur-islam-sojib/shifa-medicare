@@ -13,11 +13,11 @@ Goal: Move backend from Next.js route handlers/actions to Express 5 (`server/`),
   - [x] `user/profile` (`server/src/modules/user/`, `/api/users/profile`, `/api/profile`; deleted 2 Next routes)
   - [x] `auth` (`server/src/modules/auth/`, `register`, `login`, `verify-email`, `forgot-password`, `reset-password`, `google-login` 410; deleted 6 Next routes; `/api/auth/[...nextauth]` stays in web)
   - [x] `appointment` (`server/src/modules/appointments/`, `/api/appointments*`; deleted 7 Next appointment routes; patient/doctor appointment pages now use `serverApiFetch`)
-  - [ ] `payment`
-  - [ ] `video`
-  - [ ] `ambulance`
-  - [ ] `doctor reports`
-  - [ ] `admin`
+  - [x] `payment` (`server/src/modules/payment/`, `/api/payment/init`, `/api/payment/ipn`, `/api/payment/invoice/:tran_id`; deleted 3 Next payment routes; success pages use `serverApiFetch`)
+  - [x] `video` (`server/src/modules/video/`, `/api/video/token`, `/api/video/no-show`, `/api/video/webhook`, `/api/video/demo`; deleted 4 Next video routes)
+  - [x] `ambulance` (`server/src/modules/ambulance/`, `/api/ambulance/*`, `/api/admin/ambulance/*`; deleted 14 Next ambulance routes)
+  - [x] `doctor reports` (`server/src/modules/doctor-reports/`, `/api/doctor/reports/*`; deleted 6 Next report routes)
+  - [x] `admin` (`server/src/modules/admin/`, `/api/admin/*`; deleted Next admin API routes; admin dashboard actions now call Express)
 - [ ] **Phase 3**: PostgreSQL schema design (Drizzle + PostGIS + ER diagram; stop for review)
 - [ ] **Phase 4**: Idempotent Mongo → Postgres data copy script
 - [ ] **Phase 5**: Swap queries to Drizzle (one module per session)
