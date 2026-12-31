@@ -7,7 +7,9 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
   NEXTAUTH_SECRET: z.string().min(1, "NEXTAUTH_SECRET is required"),
   CORS_ORIGIN: z.string().default("http://localhost:3000"),
+  /** @deprecated Only used by the one-time migrate:mongo-to-pg script. */
   MONGO_URI: z.string().min(1).optional(),
+  /** @deprecated Only used by the one-time migrate:mongo-to-pg script. */
   DB_NAME: z.string().min(1).optional(),
   EMAIL_USER: z.string().min(1).optional(),
   EMAIL_PASS: z.string().min(1).optional(),
@@ -31,6 +33,7 @@ const envSchema = z.object({
   HOSPITALS_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
   INTERNAL_API_SECRET: z.string().min(1).optional(),
   DATABASE_URL: z.string().min(1).optional(),
+  BACKGROUND_JOBS_ENABLED: z.coerce.boolean().optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;

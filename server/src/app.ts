@@ -1,6 +1,5 @@
 import express, { type Express } from "express";
 import type { Env } from "./config/env.js";
-import { configureMongo } from "./db/mongo.js";
 import { configurePostgres } from "./db/postgres.js";
 import type { SendEmailOptions } from "./lib/email.js";
 import { createAuthMiddleware } from "./middleware/auth.js";
@@ -10,7 +9,10 @@ import { createAuthRouter } from "./modules/auth/auth.routes.js";
 import { createAppointmentsRouter } from "./modules/appointments/appointments.routes.js";
 import { createPaymentRouter } from "./modules/payment/payment.routes.js";
 import { createVideoRouter } from "./modules/video/video.routes.js";
-import { createAmbulanceRouter, createAdminAmbulanceRouter } from "./modules/ambulance/ambulance.routes.js";
+import {
+  createAmbulanceRouter,
+  createAdminAmbulanceRouter,
+} from "./modules/ambulance/ambulance.routes.js";
 import { createDoctorReportsRouter } from "./modules/doctor-reports/doctor-reports.routes.js";
 import { createAdminRouter } from "./modules/admin/admin.routes.js";
 import { createBlogRouter } from "./modules/blog/blog.routes.js";
@@ -36,35 +38,52 @@ export interface AppDependencies {
   ) => void;
 }
 
+const RATE_LIMIT_SKIP_PATHS = new Set([
+  "/health",
+  "/payment/ipn",
+  "/video/webhook",
+]);
+
+function parseAllowedOrigins(raw: string): Set<string> {
+  return new Set(
+    raw
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean),
+  );
+}
+
 export function createApp({
   env,
   sendEmailFn,
   registerRoutes,
 }: AppDependencies): Express {
-  configureMongo(env);
   configurePostgres(env);
   const app = express();
   const auth = createAuthMiddleware(env.NEXTAUTH_SECRET);
+  const allowedOrigins = parseAllowedOrigins(env.CORS_ORIGIN);
 
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
 
-  // Basic rate limiting across /api
+  // Scoped rate limiting across /api (health probes & signed webhooks excluded)
   app.use(
     "/api",
     createRateLimiter({
       windowMs: env.RATE_LIMIT_WINDOW_MS,
       maxRequests: env.RATE_LIMIT_MAX,
+      skip: (req) => RATE_LIMIT_SKIP_PATHS.has(req.path),
     }),
   );
 
   app.use("/api/video/webhook", express.raw({ type: "*/*", limit: "1mb" }));
 
-  // CORS for direct browser calls when needed (Next.js rewrites are same-origin)
+  // Configurable multi-origin CORS for direct browser calls
   app.use((req, res, next) => {
     const origin = req.headers.origin;
-    if (origin && origin === env.CORS_ORIGIN) {
+    if (origin && allowedOrigins.has(origin)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
       res.setHeader("Access-Control-Allow-Credentials", "true");
       res.setHeader(
         "Access-Control-Allow-Headers",
@@ -87,7 +106,10 @@ export function createApp({
 
   app.use("/health", createHealthRouter(env));
   app.use("/api/health", createHealthRouter(env));
-  app.use("/api/auth", createAuthRouter(sendEmailFn, env.INTERNAL_API_SECRET || env.NEXTAUTH_SECRET));
+  app.use(
+    "/api/auth",
+    createAuthRouter(sendEmailFn, env.INTERNAL_API_SECRET || env.NEXTAUTH_SECRET),
+  );
   app.use("/api/appointments", createAppointmentsRouter(auth));
   app.use("/api/payment", createPaymentRouter(auth, env));
   app.use("/api/video", createVideoRouter(auth, env));
@@ -105,7 +127,6 @@ export function createApp({
   app.use("/api/doctor/profile", createDoctorProfileRouter(auth));
   app.use("/api/users/profile", createUsersProfileRouter(auth));
   app.use("/api/profile", createProfileRouter(auth));
-
 
   if (registerRoutes) {
     registerRoutes(app, auth);

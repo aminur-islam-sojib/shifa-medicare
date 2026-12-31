@@ -1,17 +1,35 @@
+import { sql } from "drizzle-orm";
 import { Router } from "express";
 import type { Env } from "../config/env.js";
+import { getPg } from "../db/postgres.js";
 
 export function createHealthRouter(env: Env) {
   const router = Router();
 
-  router.get("/", (_req, res) => {
+  router.get("/", async (_req, res) => {
     const memory = process.memoryUsage();
+    let database: "connected" | "disconnected" | "unconfigured" =
+      env.DATABASE_URL ? "connected" : "unconfigured";
+
+    if (env.DATABASE_URL) {
+      try {
+        await getPg().execute(sql`select 1`);
+      } catch {
+        database = "disconnected";
+      }
+    }
+
+    const healthy = database !== "disconnected";
     res.setHeader("Cache-Control", "no-store");
-    res.status(200).json({
-      status: "healthy",
+    res.status(healthy ? 200 : 503).json({
+      status: healthy ? "healthy" : "degraded",
       service: "shifa-server",
       timestamp: new Date().toISOString(),
       uptimeSeconds: Math.floor(process.uptime()),
+      database: {
+        engine: "postgresql",
+        status: database,
+      },
       app: {
         env: env.NODE_ENV,
       },

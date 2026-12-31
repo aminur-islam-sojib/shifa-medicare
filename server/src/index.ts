@@ -1,10 +1,14 @@
 import { createApp } from "./app.js";
 import { loadEnv } from "./config/env.js";
-import { closeMongo } from "./db/mongo.js";
 import { closePostgres } from "./db/postgres.js";
+import { startBackgroundJobs } from "./jobs/scheduler.js";
 
 const env = loadEnv();
 const app = createApp({ env });
+
+const jobsEnabled =
+  env.BACKGROUND_JOBS_ENABLED ?? env.NODE_ENV !== "test";
+const jobs = jobsEnabled && env.DATABASE_URL ? startBackgroundJobs() : null;
 
 const host = process.env.HOST || "127.0.0.1";
 const server = app.listen(env.PORT, host, () => {
@@ -15,11 +19,9 @@ const server = app.listen(env.PORT, host, () => {
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
+    jobs?.stop();
     server.close(async () => {
-      await Promise.all([
-        closeMongo().catch(() => undefined),
-        closePostgres().catch(() => undefined),
-      ]);
+      await closePostgres().catch(() => undefined);
       process.exit(0);
     });
   });

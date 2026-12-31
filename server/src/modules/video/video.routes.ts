@@ -104,11 +104,8 @@ export function createVideoRouter(
               custom: { demo: true, createdAt: new Date().toISOString() },
             },
           });
-        } catch (error) {
-          console.log(
-            "Demo call already exists or error creating:",
-            error instanceof Error ? error.message : String(error),
-          );
+        } catch {
+          // Demo call may already exist on Stream; proceed to return callId.
         }
         res.status(200).json({
           callId: DEMO_CALL_ID,

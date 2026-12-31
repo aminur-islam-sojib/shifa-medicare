@@ -1,4 +1,3 @@
-import { ObjectId } from "mongodb";
 import {
   AMBULANCE_BOOKING_STATUSES,
   AMBULANCE_DISPATCH_STATUSES,
@@ -20,8 +19,8 @@ export type AmbulanceBookingStatus =
 export type AmbulanceVehicleType = (typeof AMBULANCE_VEHICLE_TYPES)[number];
 
 export type AmbulanceProvider = {
-  _id?: ObjectId;
-  userId: ObjectId;
+  _id?: string;
+  userId: string;
   displayName: string;
   organizationType: "hospital" | "private" | "individual";
   approvalStatus: AmbulanceProviderApprovalStatus;
@@ -46,15 +45,15 @@ export type AmbulanceProvider = {
     state: "none" | "suspended";
     reason: string | null;
     updatedAt: Date | null;
-    updatedBy: ObjectId | null;
+    updatedBy: string | null;
   };
   createdAt: Date;
   updatedAt: Date;
 };
 
 export type AmbulanceVehicle = {
-  _id?: ObjectId;
-  providerId: ObjectId;
+  _id?: string;
+  providerId: string;
   vehicleNumber: string;
   vehicleType: AmbulanceVehicleType;
   capabilities: string[];
@@ -70,9 +69,9 @@ export type AmbulanceVehicle = {
 };
 
 export type AmbulanceAvailability = {
-  _id?: ObjectId;
-  providerId: ObjectId;
-  vehicleId: ObjectId | null;
+  _id?: string;
+  providerId: string;
+  vehicleId: string | null;
   isOnline: boolean;
   dispatchStatus: AmbulanceDispatchStatus;
   currentLocation: GeoPoint | null;
@@ -85,8 +84,8 @@ export type AmbulanceAvailability = {
 };
 
 export type AmbulanceBookingCandidate = {
-  providerId: ObjectId;
-  vehicleId: ObjectId;
+  providerId: string;
+  vehicleId: string;
   distanceMeters: number;
   rank: number;
   status: "queued" | "offered" | "accepted" | "rejected" | "expired" | "skipped";
@@ -96,9 +95,9 @@ export type AmbulanceBookingCandidate = {
 };
 
 export type AmbulanceBooking = {
-  _id?: ObjectId;
+  _id?: string;
   bookingCode: string;
-  patientId: ObjectId;
+  patientId: string;
   status: AmbulanceBookingStatus;
   pickup: {
     address: string;
@@ -119,8 +118,8 @@ export type AmbulanceBooking = {
     requiresStretcher: boolean;
   };
   candidateProviders: AmbulanceBookingCandidate[];
-  assignedProviderId: ObjectId | null;
-  assignedVehicleId: ObjectId | null;
+  assignedProviderId: string | null;
+  assignedVehicleId: string | null;
   dispatch: {
     searchRadiusMeters: number;
     offerExpiresAt: Date | null;
@@ -134,7 +133,7 @@ export type AmbulanceBooking = {
   timeline: Array<{
     type: string;
     at: Date;
-    actorId: ObjectId | null;
+    actorId: string | null;
     note?: string | null;
   }>;
   createdAt: Date;
@@ -142,10 +141,10 @@ export type AmbulanceBooking = {
 };
 
 export type AmbulanceLocationEvent = {
-  _id?: ObjectId;
-  providerId: ObjectId;
-  vehicleId: ObjectId | null;
-  bookingId?: ObjectId | null;
+  _id?: string;
+  providerId: string;
+  vehicleId: string | null;
+  bookingId?: string | null;
   location: GeoPoint;
   capturedAt: Date;
   source: "device" | "manual" | "system";

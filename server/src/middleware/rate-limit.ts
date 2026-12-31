@@ -8,13 +8,19 @@ type Bucket = {
 export interface RateLimitOptions {
   windowMs: number;
   maxRequests: number;
+  skip?: (req: Request) => boolean;
 }
 
 export function createRateLimiter(options: RateLimitOptions) {
-  const { windowMs, maxRequests } = options;
+  const { windowMs, maxRequests, skip } = options;
   const buckets = new Map<string, Bucket>();
 
   return function rateLimit(req: Request, res: Response, next: NextFunction) {
+    if (skip?.(req)) {
+      next();
+      return;
+    }
+
     const forwarded = req.headers["x-forwarded-for"];
     const ip =
       (Array.isArray(forwarded) ? forwarded[0] : forwarded?.split(",")[0])
