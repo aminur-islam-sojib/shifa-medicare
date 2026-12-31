@@ -30,6 +30,7 @@ const envSchema = z.object({
   HOSPITALS_CACHE_TTL_S: z.coerce.number().int().positive().default(600),
   HOSPITALS_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
   INTERNAL_API_SECRET: z.string().min(1).optional(),
+  DATABASE_URL: z.string().min(1).optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;
