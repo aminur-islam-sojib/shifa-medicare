@@ -1,9 +1,16 @@
 import crypto from "node:crypto";
-import { ObjectId, type Document } from "mongodb";
-import { collections, dbConnect } from "../../db/mongo.js";
-import { HttpError } from "../../middleware/error-handler.js";
-import type { SessionUser } from "../../middleware/auth.js";
+import { and, eq, inArray, isNull, lt } from "drizzle-orm";
 import type { Env } from "../../config/env.js";
+import { isMongoObjectId, isUuid, resolvePgUserId } from "../../db/id.js";
+import { getPg } from "../../db/postgres.js";
+import {
+  appointmentAuditLogs,
+  appointments,
+  doctors,
+  users,
+} from "../../db/schema/index.js";
+import type { SessionUser } from "../../middleware/auth.js";
+import { HttpError } from "../../middleware/error-handler.js";
 import {
   generateVideoToken,
   getStreamApiKey,
@@ -11,7 +18,7 @@ import {
   getStreamWebhookSecret,
 } from "./stream.js";
 
-const JOINABLE_STATUSES = ["Approved", "Confirmed", "confirmed", "in-progress"];
+const JOINABLE_STATUSES = ["approved", "confirmed", "in_progress"] as const;
 
 function safeEqual(a: string, b: string) {
   const left = Buffer.from(a);
@@ -32,40 +39,80 @@ export function validateStreamWebhookSignature(
   return safeEqual(computed, signature);
 }
 
+async function resolveAppointmentIdOrThrow(rawId: string): Promise<string> {
+  const id = rawId?.trim();
+  if (!id || (!isUuid(id) && !isMongoObjectId(id))) {
+    throw new HttpError(400, "Invalid appointment id");
+  }
+  if (isUuid(id)) return id;
+
+  const db = getPg();
+  const [row] = await db
+    .select({ id: appointments.id })
+    .from(appointments)
+    .where(eq(appointments.mongoId, id))
+    .limit(1);
+  if (!row) {
+    throw new HttpError(404, "Appointment not found");
+  }
+  return row.id;
+}
+
 export async function createVideoToken(
   env: Env,
   user: SessionUser,
   appointmentId: string,
 ) {
-  if (!ObjectId.isValid(appointmentId)) {
-    throw new HttpError(400, "Invalid appointment id");
-  }
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const appointment = await appointments.findOne({
-    _id: new ObjectId(appointmentId),
-  });
+  const pgAppointmentId = await resolveAppointmentIdOrThrow(appointmentId);
+  const db = getPg();
+
+  const [appointment] = await db
+    .select()
+    .from(appointments)
+    .where(eq(appointments.id, pgAppointmentId))
+    .limit(1);
+
   if (!appointment) {
     throw new HttpError(404, "Appointment not found");
   }
 
-  const doctorId = String(appointment.doctor);
-  const patientId = String(appointment.patient);
+  const pgUserId = await resolvePgUserId({ id: user.id, email: user.email });
   const role = String(user.role).toLowerCase();
+
+  let doctorProfileId: string | null = null;
+  if (role === "doctor") {
+    if (user.doctorId && isUuid(user.doctorId)) {
+      doctorProfileId = user.doctorId;
+    } else if (user.doctorId && isMongoObjectId(user.doctorId)) {
+      const [row] = await db
+        .select({ id: doctors.id })
+        .from(doctors)
+        .where(eq(doctors.mongoId, user.doctorId))
+        .limit(1);
+      doctorProfileId = row?.id ?? null;
+    }
+    if (!doctorProfileId && pgUserId) {
+      const [byUser] = await db
+        .select({ id: doctors.id })
+        .from(doctors)
+        .where(eq(doctors.userId, pgUserId))
+        .limit(1);
+      doctorProfileId = byUser?.id ?? null;
+    }
+  }
+
   const isDoctorOwner =
-    role === "doctor" &&
-    (doctorId === user.id ||
-      (Boolean(user.doctorId) && doctorId === user.doctorId));
-  const isPatientOwner = role === "patient" && patientId === user.id;
+    role === "doctor" && doctorProfileId === appointment.doctorId;
+  const isPatientOwner =
+    role === "patient" && pgUserId !== null && pgUserId === appointment.patientId;
+
   if (!isDoctorOwner && !isPatientOwner) {
     throw new HttpError(403, "Forbidden");
   }
 
-  const isPaidVideo =
-    appointment.consultationType === "video" &&
-    appointment.paymentStatus === "paid";
   const canBypass = env.NODE_ENV !== "production";
   if (
-    !JOINABLE_STATUSES.includes(String(appointment.status)) &&
+    !(JOINABLE_STATUSES as readonly string[]).includes(appointment.status) &&
     !canBypass
   ) {
     throw new HttpError(
@@ -74,28 +121,22 @@ export async function createVideoToken(
     );
   }
 
-  const appointmentDate = new Date(appointment.appointmentDate);
-  const persistedJoinFrom = appointment.videoSession?.joinFrom;
-  const persistedJoinUntil = appointment.videoSession?.joinUntil;
-  const joinFrom = persistedJoinFrom
-    ? new Date(persistedJoinFrom)
-    : new Date(appointmentDate.getTime() - 10 * 60 * 1000);
-  const joinUntil = persistedJoinUntil
-    ? new Date(persistedJoinUntil)
-    : new Date(appointmentDate.getTime() + 60 * 60 * 1000);
+  const joinFrom =
+    appointment.videoJoinFrom ??
+    new Date(appointment.appointmentDate.getTime() - 10 * 60 * 1000);
+  const joinUntil =
+    appointment.videoJoinUntil ??
+    new Date(appointment.appointmentDate.getTime() + 60 * 60 * 1000);
   const now = new Date();
-  if (
-    (now < joinFrom || now > joinUntil) &&
-    !isPaidVideo &&
-    !canBypass
-  ) {
+
+  if ((now < joinFrom || now > joinUntil) && !canBypass) {
     throw new HttpError(
       403,
       "Consultation can only be joined from 10 minutes before until 60 minutes after appointment time.",
     );
   }
 
-  let callId = appointment.videoSession?.callId;
+  let callId = appointment.videoCallId;
   if (!callId) {
     if (
       appointment.consultationType !== "video" ||
@@ -108,105 +149,111 @@ export async function createVideoToken(
         );
       }
     }
-    callId = `consultation_${appointment._id.toString()}`;
-    await appointments.updateOne(
-      { _id: appointment._id },
-      ({
-        $set: {
-          videoSession: {
-            provider: "stream",
-            ...(appointment.videoSession || {}),
-            callId,
-            meetingLink: env.NEXT_PUBLIC_APP_URL
-              ? `${env.NEXT_PUBLIC_APP_URL.replace(/\/+$/, "")}/consultation/${appointment._id}`
-              : `/consultation/${appointment._id}`,
-            joinFrom,
-            joinUntil,
-            createdAt: appointment.videoSession?.createdAt || now,
-          },
-          updatedAt: now,
-        },
-        $push: {
-          auditTrail: {
-            action: "Video session auto-initialized",
-            performedBy: "System",
-            from: appointment.status,
-            to: appointment.status,
-            at: now,
-          },
-        },
-      }) as any,
-    );
-  }
+    callId = `consultation_${appointment.id}`;
+    const meetingLink = env.NEXT_PUBLIC_APP_URL
+      ? `${env.NEXT_PUBLIC_APP_URL.replace(/\/+$/, "")}/consultation/${appointment.id}`
+      : `/consultation/${appointment.id}`;
 
-  const users = await dbConnect<Document>(collections.USERS);
-  const doctors = await dbConnect<Document>(collections.DOCTORS);
-  const [patientUser, doctorProfile] = await Promise.all([
-    users.findOne({ _id: appointment.patient }),
-    doctors.findOne({ _id: appointment.doctor }),
-  ]);
-  let doctorUser = await users.findOne({ doctorId: appointment.doctor });
-  if (!doctorUser && doctorProfile?.email) {
-    doctorUser = await users.findOne({
-      email: String(doctorProfile.email).toLowerCase(),
+    await db.transaction(async (tx) => {
+      await tx
+        .update(appointments)
+        .set({
+          videoProvider: "stream",
+          videoCallId: callId,
+          videoMeetingLink: meetingLink,
+          videoJoinFrom: joinFrom,
+          videoJoinUntil: joinUntil,
+          updatedAt: now,
+        })
+        .where(eq(appointments.id, appointment.id));
+
+      await tx.insert(appointmentAuditLogs).values({
+        appointmentId: appointment.id,
+        action: "Video session auto-initialized",
+        performedBy: "System",
+        fromStatus: appointment.status,
+        toStatus: appointment.status,
+        createdAt: now,
+      });
     });
   }
-  const patientUserId = patientId;
-  const doctorUserId =
-    doctorUser?._id?.toString?.() ||
-    doctorId;
 
-  if (!patientUserId || !doctorUserId) {
-    throw new HttpError(409, "Unable to resolve consultation participants");
+  const [doctorProfile] = await db
+    .select({ id: doctors.id, userId: doctors.userId, email: doctors.email })
+    .from(doctors)
+    .where(eq(doctors.id, appointment.doctorId))
+    .limit(1);
+
+  let doctorUserId = doctorProfile?.userId ?? null;
+  if (!doctorUserId && doctorProfile?.email) {
+    const [doctorUser] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.email, doctorProfile.email.toLowerCase()))
+      .limit(1);
+    doctorUserId = doctorUser?.id ?? null;
   }
 
-  const streamClient = getStreamServerClient(env) as any;
+  const resolvedDoctorUserId = doctorUserId ?? appointment.doctorId;
+  const resolvedPatientUserId = appointment.patientId;
+  const callerUserId = pgUserId ?? user.id;
+
+  const streamClient = getStreamServerClient(env) as {
+    video: {
+      call: (
+        type: string,
+        id: string,
+      ) => { getOrCreate: (args: Record<string, unknown>) => Promise<unknown> };
+    };
+  };
   const call = streamClient.video.call("default", callId);
   await call.getOrCreate({
     data: {
-      created_by_id: user.id,
+      created_by_id: callerUserId,
       members: [
-        { user_id: doctorUserId },
-        { user_id: patientUserId },
-        { user_id: user.id },
+        { user_id: resolvedDoctorUserId },
+        { user_id: resolvedPatientUserId },
+        { user_id: callerUserId },
       ].filter(
         (member, index, all) =>
           all.findIndex((item) => item.user_id === member.user_id) === index,
       ),
-      custom: { appointmentId: appointment._id.toString() },
+      custom: { appointmentId: appointment.id },
     },
   });
 
   return {
     apiKey: getStreamApiKey(env),
-    token: generateVideoToken(env, user.id),
+    token: generateVideoToken(env, callerUserId),
     callId,
-    userId: user.id,
+    userId: callerUserId,
     userName: user.name || "Shifa User",
     userRole: user.role || "unknown",
   };
 }
 
 export async function markNoShowAppointments(now = new Date()) {
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
+  const db = getPg();
   const threshold = new Date(now.getTime() - 15 * 60 * 1000);
-  const result = await appointments.updateMany(
-    {
-      status: { $in: ["Confirmed", "confirmed"] },
-      appointmentDate: { $lt: threshold },
-      $or: [
-        { "videoSession.startedAt": { $exists: false } },
-        { "videoSession.startedAt": null },
-      ],
-    },
-    {
-      $set: { status: "no-show", updatedAt: new Date() },
-    } as any,
-  );
-  return result.modifiedCount;
+
+  const updated = await db
+    .update(appointments)
+    .set({ status: "no_show", updatedAt: now })
+    .where(
+      and(
+        eq(appointments.status, "confirmed"),
+        lt(appointments.appointmentDate, threshold),
+        isNull(appointments.videoStartedAt),
+      ),
+    )
+    .returning({ id: appointments.id });
+
+  return updated.length;
 }
 
-function extractCallId(event: Document) {
+type WebhookEvent = Record<string, any>;
+
+function extractCallId(event: WebhookEvent): string | null {
   if (typeof event.call?.id === "string") return event.call.id;
   if (typeof event.call_id === "string") return event.call_id;
   if (typeof event.callId === "string") return event.callId;
@@ -221,7 +268,7 @@ function extractDate(value: unknown, fallback = new Date()) {
   return Number.isNaN(date.getTime()) ? fallback : date;
 }
 
-function extractDuration(event: Document) {
+function extractDuration(event: WebhookEvent): number | undefined {
   const candidates = [
     event.duration_seconds,
     event.call?.session?.duration_seconds,
@@ -229,57 +276,64 @@ function extractDuration(event: Document) {
     event.session?.duration_seconds,
   ];
   return candidates.find(
-    (value) => typeof value === "number" && Number.isFinite(value),
-  ) as number | undefined;
+    (value): value is number =>
+      typeof value === "number" && Number.isFinite(value),
+  );
 }
 
-export async function handleStreamWebhookEvent(event: Document) {
+export async function handleStreamWebhookEvent(event: WebhookEvent) {
   const eventType = event.type;
   const callId = extractCallId(event);
   if (!eventType || !callId) {
     return { ok: false, message: "Missing event type or call id" };
   }
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
+
+  const db = getPg();
 
   if (eventType === "call.session_started") {
     const startedAt = extractDate(
       event.call_session?.started_at || event.call?.session?.started_at,
     );
-    const result = await appointments.updateOne(
-      {
-        "videoSession.callId": callId,
-        status: { $in: ["Confirmed", "confirmed"] },
-      },
-      {
-        $set: {
-          status: "in-progress",
-          "videoSession.startedAt": startedAt,
-          updatedAt: new Date(),
-        },
-      },
-    );
-    return { ok: true, modifiedCount: result.modifiedCount };
+    const updated = await db
+      .update(appointments)
+      .set({
+        status: "in_progress",
+        videoStartedAt: startedAt,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(appointments.videoCallId, callId),
+          inArray(appointments.status, ["approved", "confirmed"]),
+        ),
+      )
+      .returning({ id: appointments.id });
+    return { ok: true, modifiedCount: updated.length };
   }
+
   if (eventType === "call.session_ended") {
     const endedAt = extractDate(
       event.call_session?.ended_at || event.call?.session?.ended_at,
     );
     const duration = extractDuration(event);
-    const result = await appointments.updateOne(
-      { "videoSession.callId": callId, status: "in-progress" },
-      ({
-        $set: {
-          status: "completed",
-          "videoSession.endedAt": endedAt,
-          ...(duration !== undefined
-            ? { "videoSession.durationSeconds": duration }
-            : {}),
-          updatedAt: new Date(),
-        },
-      }) as any,
-    );
-    return { ok: true, modifiedCount: result.modifiedCount };
+    const updated = await db
+      .update(appointments)
+      .set({
+        status: "completed",
+        videoEndedAt: endedAt,
+        ...(duration !== undefined ? { videoDurationSeconds: Math.round(duration) } : {}),
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(appointments.videoCallId, callId),
+          eq(appointments.status, "in_progress"),
+        ),
+      )
+      .returning({ id: appointments.id });
+    return { ok: true, modifiedCount: updated.length };
   }
+
   if (eventType === "call.recording_ready") {
     const recordingUrl =
       event.recording?.url ||
@@ -290,13 +344,16 @@ export async function handleStreamWebhookEvent(event: Document) {
     if (!recordingUrl) {
       return { ok: false, message: "Recording URL missing" };
     }
-    const result = await appointments.updateOne(
-      { "videoSession.callId": callId },
-      {
-        $set: { "videoSession.recordingUrl": recordingUrl, updatedAt: new Date() },
-      },
-    );
-    return { ok: true, modifiedCount: result.modifiedCount };
+    const updated = await db
+      .update(appointments)
+      .set({
+        videoRecordingUrl: String(recordingUrl),
+        updatedAt: new Date(),
+      })
+      .where(eq(appointments.videoCallId, callId))
+      .returning({ id: appointments.id });
+    return { ok: true, modifiedCount: updated.length };
   }
+
   return { ok: true, ignored: true };
 }

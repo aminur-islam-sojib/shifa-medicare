@@ -1,41 +1,59 @@
-import { ObjectId, type Document } from "mongodb";
-import { collections, dbConnect } from "../../db/mongo.js";
-import { HttpError } from "../../middleware/error-handler.js";
+import { and, asc, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { isMongoObjectId, isUuid, resolvePgUserId } from "../../db/id.js";
+import { getPg } from "../../db/postgres.js";
+import {
+  appointmentAuditLogs,
+  appointments,
+  doctorAvailabilities,
+  doctors,
+  followUps,
+  payments,
+  users,
+} from "../../db/schema/index.js";
 import type { SessionUser } from "../../middleware/auth.js";
+import { HttpError } from "../../middleware/error-handler.js";
 
-const OCCUPYING_STATUSES = ["PendingPayment", "Confirmed", "Approved"];
-const VISIBLE_STATUSES = [
-  "PendingPayment",
-  "scheduled",
-  "Confirmed",
+type PgAppointmentStatus =
+  | "pending_payment"
+  | "approved"
+  | "confirmed"
+  | "in_progress"
+  | "completed"
+  | "cancelled"
+  | "no_show"
+  | "expired";
+
+type PgConsultationType = "video" | "in_person";
+
+const OCCUPYING_STATUSES: PgAppointmentStatus[] = [
+  "pending_payment",
+  "approved",
   "confirmed",
-  "in-progress",
-  "Approved",
-  "completed",
-  "Completed",
-  "complete",
-  "Cancelled",
-  "cancelled",
-  "no-show",
-  "Expired",
+  "in_progress",
 ];
 
-const TAB_STATUSES: Record<string, string[]> = {
-  upcoming: [
-    "PendingPayment",
-    "scheduled",
-    "Approved",
-    "Confirmed",
-    "confirmed",
-    "in-progress",
-  ],
-  completed: ["completed", "complete", "Completed"],
-  cancelled: ["Cancelled", "cancelled", "Expired"],
-  "no-show": ["no-show"],
+const VISIBLE_STATUSES: PgAppointmentStatus[] = [
+  "pending_payment",
+  "approved",
+  "confirmed",
+  "in_progress",
+  "completed",
+  "cancelled",
+  "no_show",
+  "expired",
+];
+
+const TAB_STATUSES: Record<string, PgAppointmentStatus[]> = {
+  upcoming: ["pending_payment", "approved", "confirmed", "in_progress"],
+  completed: ["completed"],
+  cancelled: ["cancelled", "expired"],
+  "no-show": ["no_show"],
 };
 
-function isValidObjectId(value: unknown) {
-  return ObjectId.isValid(String(value || ""));
+function isUniqueViolation(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const e = error as { code?: string; cause?: { code?: string } };
+  return e.code === "23505" || e.cause?.code === "23505";
 }
 
 function parseUtcDate(value: unknown): Date | null {
@@ -66,23 +84,216 @@ function generateTimeSlots(
   const end = new Date(date);
   end.setUTCHours(endHour, endMinute, 0, 0);
   const slots: string[] = [];
-  for (let cursor = start.getTime(); cursor < end.getTime(); cursor += duration * 60_000) {
-    const slot = new Date(cursor);
-    slots.push(getUtcTimeSlot(slot));
+  for (
+    let cursor = start.getTime();
+    cursor < end.getTime();
+    cursor += duration * 60_000
+  ) {
+    slots.push(getUtcTimeSlot(new Date(cursor)));
   }
   return slots;
 }
 
-export async function createAppointment(user: SessionUser, body: {
-  doctor: string;
-  appointmentDate: string;
-  consultationType: string;
-  symptoms?: string;
-  amount?: number | string;
-}) {
-  if (!isValidObjectId(user.id) || !isValidObjectId(body.doctor)) {
-    throw new HttpError(400, "Invalid patient or doctor ID");
+function normalizeStatus(value: string): PgAppointmentStatus | null {
+  const cleaned = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  switch (cleaned) {
+    case "pendingpayment":
+    case "pending_payment":
+    case "scheduled":
+      return "pending_payment";
+    case "approved":
+      return "approved";
+    case "confirmed":
+      return "confirmed";
+    case "in_progress":
+    case "inprogress":
+      return "in_progress";
+    case "complete":
+    case "completed":
+      return "completed";
+    case "cancel":
+    case "cancelled":
+    case "canceled":
+      return "cancelled";
+    case "no_show":
+    case "noshow":
+      return "no_show";
+    case "expired":
+      return "expired";
+    default:
+      return null;
   }
+}
+
+function normalizeConsultationType(value: string): PgConsultationType {
+  const cleaned = String(value || "").trim().toLowerCase();
+  if (cleaned === "in_person" || cleaned === "in-person" || cleaned === "clinic") {
+    return "in_person";
+  }
+  return "video";
+}
+
+function allowedTransition(from: PgAppointmentStatus, to: PgAppointmentStatus) {
+  const allowed: Record<PgAppointmentStatus, PgAppointmentStatus[]> = {
+    pending_payment: ["cancelled", "expired"],
+    approved: ["confirmed", "cancelled"],
+    confirmed: ["in_progress", "completed", "cancelled", "no_show"],
+    in_progress: ["completed", "cancelled"],
+    completed: [],
+    cancelled: [],
+    no_show: [],
+    expired: [],
+  };
+  return allowed[from]?.includes(to) === true;
+}
+
+async function resolveAppointmentIdOrThrow(rawId: string): Promise<string> {
+  const id = rawId?.trim();
+  if (!id || (!isUuid(id) && !isMongoObjectId(id))) {
+    throw new HttpError(400, "Invalid appointment id");
+  }
+  if (isUuid(id)) return id;
+
+  const db = getPg();
+  const [row] = await db
+    .select({ id: appointments.id })
+    .from(appointments)
+    .where(eq(appointments.mongoId, id))
+    .limit(1);
+  if (!row) {
+    throw new HttpError(404, "Appointment not found");
+  }
+  return row.id;
+}
+
+async function resolveDoctorIdOrThrow(rawId: string): Promise<string> {
+  const id = rawId?.trim();
+  if (!id || (!isUuid(id) && !isMongoObjectId(id))) {
+    throw new HttpError(400, "Invalid doctor id");
+  }
+  if (isUuid(id)) return id;
+
+  const db = getPg();
+  const [row] = await db
+    .select({ id: doctors.id })
+    .from(doctors)
+    .where(eq(doctors.mongoId, id))
+    .limit(1);
+  if (!row) {
+    throw new HttpError(404, "Doctor profile not found");
+  }
+  return row.id;
+}
+
+async function resolveDoctorIdsForSession(user: SessionUser): Promise<string[]> {
+  const db = getPg();
+  const ids = new Set<string>();
+
+  if (user.doctorId) {
+    const raw = user.doctorId.trim();
+    if (isUuid(raw)) {
+      ids.add(raw);
+    } else if (isMongoObjectId(raw)) {
+      const [row] = await db
+        .select({ id: doctors.id })
+        .from(doctors)
+        .where(eq(doctors.mongoId, raw))
+        .limit(1);
+      if (row) ids.add(row.id);
+    }
+  }
+
+  const pgUserId = await resolvePgUserId({ id: user.id, email: user.email });
+  if (pgUserId) {
+    const [byUser] = await db
+      .select({ id: doctors.id })
+      .from(doctors)
+      .where(eq(doctors.userId, pgUserId))
+      .limit(1);
+    if (byUser) ids.add(byUser.id);
+  }
+
+  if (ids.size === 0 && user.email) {
+    const [byEmail] = await db
+      .select({ id: doctors.id })
+      .from(doctors)
+      .where(eq(doctors.email, user.email.trim().toLowerCase()))
+      .limit(1);
+    if (byEmail) ids.add(byEmail.id);
+  }
+
+  return Array.from(ids);
+}
+
+function serializeAppointmentRow(
+  appt: typeof appointments.$inferSelect,
+  payment?: typeof payments.$inferSelect | null,
+) {
+  return {
+    _id: appt.id,
+    id: appt.id,
+    appointmentId: appt.appointmentCode,
+    patient: appt.patientId,
+    doctor: appt.doctorId,
+    appointmentDate: appt.appointmentDate.toISOString(),
+    dateKey: appt.dateKey,
+    timeSlot: appt.timeSlot,
+    status: appt.status,
+    consultationType: appt.consultationType,
+    symptoms: appt.symptoms,
+    paymentStatus: appt.paymentStatus,
+    consultationSummary: appt.consultationSummary ?? null,
+    payment: payment
+      ? {
+          status: payment.status,
+          amount: Number(payment.amount),
+          currency: payment.currency,
+          transactionId: payment.transactionId,
+          gateway: payment.gateway,
+          valId: payment.valId,
+          gatewayStatus: payment.gatewayStatus,
+          distribution: {
+            model: "doctor-platform-v1",
+            doctorRate: Number(payment.doctorRate),
+            platformRate: Number(payment.platformRate),
+            doctorAmount: Number(payment.doctorAmount),
+            platformAmount: Number(payment.platformAmount),
+          },
+          initiatedAt: payment.initiatedAt?.toISOString() ?? null,
+          completedAt: payment.completedAt?.toISOString() ?? null,
+        }
+      : null,
+    videoSession: {
+      provider: appt.videoProvider,
+      callId: appt.videoCallId,
+      meetingLink: appt.videoMeetingLink,
+      joinFrom: appt.videoJoinFrom?.toISOString() ?? null,
+      joinUntil: appt.videoJoinUntil?.toISOString() ?? null,
+      startedAt: appt.videoStartedAt?.toISOString() ?? null,
+      endedAt: appt.videoEndedAt?.toISOString() ?? null,
+      durationSeconds: appt.videoDurationSeconds,
+      recordingUrl: appt.videoRecordingUrl,
+    },
+    createdAt: appt.createdAt.toISOString(),
+    updatedAt: appt.updatedAt.toISOString(),
+  };
+}
+
+export async function createAppointment(
+  user: SessionUser,
+  body: {
+    doctor: string;
+    appointmentDate: string;
+    consultationType: string;
+    symptoms?: string;
+    amount?: number | string;
+  },
+) {
+  const patientId = await resolvePgUserId({ id: user.id, email: user.email });
+  if (!patientId) {
+    throw new HttpError(400, "Invalid patient ID");
+  }
+  const doctorId = await resolveDoctorIdOrThrow(body.doctor);
 
   const appointmentDate = parseUtcDate(body.appointmentDate);
   if (!appointmentDate) {
@@ -94,31 +305,28 @@ export async function createAppointment(user: SessionUser, body: {
 
   const dateKey = getUtcDateKey(appointmentDate);
   const timeSlot = getUtcTimeSlot(appointmentDate);
-  const [appointments, counters, users, doctors, availabilityCollection] =
-    await Promise.all([
-      dbConnect<Document>(collections.APPOINTMENTS),
-      dbConnect<Document>(collections.COUNTERS),
-      dbConnect<Document>(collections.USERS),
-      dbConnect<Document>(collections.DOCTORS),
-      dbConnect<Document>(collections.DOCTOR_AVAILABILITIES),
-    ]);
+  const consultationType = normalizeConsultationType(body.consultationType);
+  const db = getPg();
 
-  const [patientProfile, doctorProfile] = await Promise.all([
-    users.findOne(
-      { _id: new ObjectId(user.id) },
-      { projection: { role: 1, status: 1, isBanned: 1, moderation: 1 } },
-    ),
-    doctors.findOne(
-      { _id: new ObjectId(body.doctor) },
-      {
-        projection: {
-          status: 1,
-          isBanned: 1,
-          moderation: 1,
-          consultationFee: 1,
-        },
-      },
-    ),
+  const [[patientProfile], [doctorProfile]] = await Promise.all([
+    db
+      .select({
+        role: users.role,
+        status: users.status,
+        moderation: users.moderation,
+      })
+      .from(users)
+      .where(eq(users.id, patientId))
+      .limit(1),
+    db
+      .select({
+        status: doctors.status,
+        moderation: doctors.moderation,
+        consultationFee: doctors.consultationFee,
+      })
+      .from(doctors)
+      .where(eq(doctors.id, doctorId))
+      .limit(1),
   ]);
 
   if (!patientProfile || patientProfile.role !== "patient") {
@@ -130,7 +338,8 @@ export async function createAppointment(user: SessionUser, body: {
 
   if (
     patientProfile.status === "inactive" ||
-    patientProfile.isBanned === true ||
+    patientProfile.status === "suspended" ||
+    patientProfile.status === "banned" ||
     patientProfile.moderation?.state === "banned"
   ) {
     throw new HttpError(
@@ -140,7 +349,8 @@ export async function createAppointment(user: SessionUser, body: {
   }
   if (
     doctorProfile.status === "inactive" ||
-    doctorProfile.isBanned === true ||
+    doctorProfile.status === "suspended" ||
+    doctorProfile.status === "banned" ||
     doctorProfile.moderation?.state === "banned"
   ) {
     throw new HttpError(
@@ -149,152 +359,111 @@ export async function createAppointment(user: SessionUser, body: {
     );
   }
 
-  await appointments.updateMany(
-    {
-      status: "PendingPayment",
-      paymentStatus: "unpaid",
-      createdAt: { $lte: new Date(Date.now() - 15 * 60 * 1000) },
-    },
-    ({
-      $set: { status: "Expired", updatedAt: new Date() },
-      $push: {
-        auditTrail: {
-          action: "Auto Expired",
-          performedBy: "System",
-          from: "PendingPayment",
-          to: "Expired",
-          at: new Date(),
-        },
-      },
-    }) as any,
-  );
+  const [availability] = await db
+    .select()
+    .from(doctorAvailabilities)
+    .where(
+      and(
+        eq(doctorAvailabilities.doctorId, doctorId),
+        eq(doctorAvailabilities.dayOfWeek, appointmentDate.getUTCDay()),
+        eq(doctorAvailabilities.isActive, true),
+      ),
+    )
+    .limit(1);
 
-  const availability = await availabilityCollection.findOne({
-    doctorId: new ObjectId(body.doctor),
-    dayOfWeek: appointmentDate.getUTCDay(),
-    isActive: true,
-  });
   if (!availability) {
     throw new HttpError(400, "Doctor is not available on this day");
   }
 
-  const duration = Number(availability.slotDuration || 30);
   const validSlots = generateTimeSlots(
-    String(availability.startTime),
-    String(availability.endTime),
-    duration,
+    availability.startTime,
+    availability.endTime,
+    availability.slotDurationMin || 30,
     appointmentDate,
   );
   if (!validSlots.includes(timeSlot)) {
     throw new HttpError(400, "Invalid time slot selection");
   }
 
-  const counter = await counters.findOneAndUpdate(
-    { _id: "appointment" } as any,
-    { $inc: { seq: 1 } } as any,
-    { upsert: true, returnDocument: "after" },
-  );
-  const sequence = Number(counter?.seq || 1);
-
-  const existing = await appointments.findOne({
-    doctor: new ObjectId(body.doctor),
-    dateKey,
-    timeSlot,
-    status: { $in: OCCUPYING_STATUSES },
-  });
-  if (existing) {
-    throw new HttpError(409, "This time slot is already booked");
-  }
-
-  const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-  const appointmentId = `SHF-${datePart}-${String(sequence).padStart(5, "0")}`;
-  const payableAmount =
-    doctorProfile.consultationFee !== undefined &&
-    doctorProfile.consultationFee !== null &&
-    Number.isFinite(Number(doctorProfile.consultationFee))
-      ? Number(doctorProfile.consultationFee)
-      : 500;
-  const doctorAmount = Number((payableAmount * 0.8).toFixed(2));
-  const platformAmount = Number((payableAmount * 0.2).toFixed(2));
+  const payableAmount = Number(doctorProfile.consultationFee) || 500;
   const now = new Date();
+  const datePart = now.toISOString().slice(0, 10).replace(/-/g, "");
 
   try {
-    const result = await appointments.insertOne({
-      appointmentId,
-      patient: new ObjectId(user.id),
-      doctor: new ObjectId(body.doctor),
-      appointmentDate,
-      dateKey,
-      timeSlot,
-      status: "PendingPayment",
-      consultationType: body.consultationType,
-      symptoms: body.symptoms || "",
-      paymentStatus: "unpaid",
-      payment: {
-        status: "pending",
-        amount: payableAmount,
-        currency: "BDT",
-        distribution: {
-          model: "doctor-platform-v1",
-          doctorRate: 0.8,
-          platformRate: 0.2,
-          doctorAmount,
-          platformAmount,
-          calculatedAt: now,
-        },
-      },
-      videoSession: { provider: "stream", callId: null },
-      createdAt: now,
-      updatedAt: now,
-      auditTrail: [{
+    const created = await db.transaction(async (tx) => {
+      const [existing] = await tx
+        .select({ id: appointments.id })
+        .from(appointments)
+        .where(
+          and(
+            eq(appointments.doctorId, doctorId),
+            eq(appointments.dateKey, dateKey),
+            eq(appointments.timeSlot, timeSlot),
+            inArray(appointments.status, OCCUPYING_STATUSES),
+          ),
+        )
+        .limit(1);
+
+      if (existing) {
+        throw new HttpError(409, "This time slot is already booked");
+      }
+
+      const seqResult = await tx.execute<{ seq: string }>(
+        sql`SELECT nextval('appointment_seq')::text AS seq`,
+      );
+      const sequence = Number(seqResult.rows[0]?.seq || 1);
+      const appointmentCode = `SHF-${datePart}-${String(sequence).padStart(5, "0")}`;
+
+      const [inserted] = await tx
+        .insert(appointments)
+        .values({
+          appointmentCode,
+          patientId,
+          doctorId,
+          appointmentDate,
+          dateKey,
+          timeSlot,
+          status: "pending_payment",
+          consultationType,
+          symptoms: body.symptoms || "",
+          paymentStatus: "unpaid",
+          videoProvider: "stream",
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning({
+          id: appointments.id,
+          appointmentCode: appointments.appointmentCode,
+        });
+
+      await tx.insert(appointmentAuditLogs).values({
+        appointmentId: inserted.id,
         action: "Appointment Created",
         performedBy: "Patient",
-        from: null,
-        to: "PendingPayment",
-        at: now,
-      }],
+        fromStatus: null,
+        toStatus: "pending_payment",
+        createdAt: now,
+      });
+
+      return {
+        insertedId: inserted.id,
+        appointmentId: inserted.appointmentCode,
+        payableAmount,
+      };
     });
+
     return {
       message: "Appointment created successfully",
-      insertedId: result.insertedId,
-      appointmentId,
+      insertedId: created.insertedId,
+      appointmentId: created.appointmentId,
     };
   } catch (error) {
-    if (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      error.code === 11000
-    ) {
+    if (error instanceof HttpError) throw error;
+    if (isUniqueViolation(error)) {
       throw new HttpError(409, "This time slot is already booked");
     }
     throw error;
   }
-}
-
-function normalizeStatus(value: string) {
-  const lower = value.trim().toLowerCase();
-  return lower === "complete" || lower === "completed"
-    ? "completed"
-    : value;
-}
-
-function allowedTransition(from: string, to: string) {
-  const allowed: Record<string, string[]> = {
-    scheduled: ["confirmed", "cancelled", "no-show"],
-    confirmed: ["in-progress", "cancelled", "no-show"],
-    "in-progress": ["completed", "cancelled"],
-    completed: [],
-    cancelled: [],
-    "no-show": [],
-    PendingPayment: ["Cancelled"],
-    Approved: ["Confirmed", "Cancelled"],
-    Confirmed: ["completed", "Completed", "Cancelled"],
-    Completed: [],
-    Cancelled: [],
-    Expired: [],
-  };
-  return allowed[from]?.includes(to) === true;
 }
 
 export async function patchAppointmentStatus(
@@ -302,39 +471,53 @@ export async function patchAppointmentStatus(
   id: string,
   newStatus: string,
 ) {
-  if (!isValidObjectId(id)) {
-    throw new HttpError(400, "Invalid ID");
-  }
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const appointment = await appointments.findOne({ _id: new ObjectId(id) });
+  const appointmentId = await resolveAppointmentIdOrThrow(id);
+  const db = getPg();
+
+  const [appointment] = await db
+    .select()
+    .from(appointments)
+    .where(eq(appointments.id, appointmentId))
+    .limit(1);
+
   if (!appointment) {
     throw new HttpError(404, "Not found");
   }
 
-  const isPatientOwner = String(appointment.patient) === user.id;
-  const doctorId = String(appointment.doctor);
-  const isDoctorOwner =
-    doctorId === user.id || (user.doctorId && doctorId === user.doctorId);
+  const pgUserId = await resolvePgUserId({ id: user.id, email: user.email });
+  const doctorIds = await resolveDoctorIdsForSession(user);
+
+  const isPatientOwner = pgUserId !== null && appointment.patientId === pgUserId;
+  const isDoctorOwner = doctorIds.includes(appointment.doctorId);
+
   if (!isPatientOwner && !isDoctorOwner) {
     throw new HttpError(403, "Not allowed to modify this appointment");
   }
 
   const normalized = normalizeStatus(newStatus);
-  if (normalized === "Approved") {
+  if (!normalized) {
+    throw new HttpError(400, "Invalid status");
+  }
+  if (normalized === "approved") {
     throw new HttpError(403, "Forbidden");
   }
-  if (["Confirmed", "completed"].includes(normalized) && !isDoctorOwner) {
+  if (
+    (normalized === "confirmed" || normalized === "completed") &&
+    !isDoctorOwner
+  ) {
     throw new HttpError(403, "Forbidden");
   }
 
-  if (newStatus === "Cancelled") {
-    if (!isPatientOwner) {
-      const appointmentTime = parseUtcDate(appointment.appointmentDate);
-      if (!appointmentTime) {
-        throw new HttpError(400, "Invalid appointment time");
-      }
+  if (normalized === "cancelled") {
+    if (
+      appointment.status === "completed" ||
+      appointment.status === "expired"
+    ) {
+      throw new HttpError(400, "Cannot cancel this appointment");
+    }
+    if (appointment.status !== "pending_payment") {
       const cancelDeadline = new Date(
-        appointmentTime.getTime() - 60 * 60 * 1000,
+        appointment.appointmentDate.getTime() - 60 * 60 * 1000,
       );
       if (new Date() > cancelDeadline) {
         throw new HttpError(
@@ -347,27 +530,22 @@ export async function patchAppointmentStatus(
         );
       }
     }
-    if (
-      ["completed", "Completed", "complete"].includes(appointment.status) ||
-      appointment.status === "Expired"
-    ) {
-      throw new HttpError(400, "Cannot cancel this appointment");
-    }
   }
 
-  if (!allowedTransition(String(appointment.status), normalized)) {
-    throw new HttpError(400, "Invalid status transition");
-  }
-
-  const isConfirm =
-    normalized === "Confirmed" || normalized === "confirmed";
+  const isConfirm = normalized === "confirmed";
   if (isConfirm) {
     if (!isDoctorOwner) {
       throw new HttpError(403, "Only assigned doctor can confirm appointment");
     }
+    const [payment] = await db
+      .select({ status: payments.status })
+      .from(payments)
+      .where(eq(payments.appointmentId, appointment.id))
+      .limit(1);
+
     if (
       appointment.paymentStatus !== "paid" ||
-      appointment.payment?.status !== "completed"
+      payment?.status !== "completed"
     ) {
       throw new HttpError(
         400,
@@ -376,41 +554,49 @@ export async function patchAppointmentStatus(
     }
   }
 
-  let auditAction = `${isPatientOwner ? "Patient" : "Doctor"} changed status to ${normalized}`;
-  if (normalized === "Cancelled") auditAction = "Patient cancelled";
-  if (normalized === "Expired") auditAction = "System expired";
-  if (normalized === "completed") auditAction = "Appointment completed";
-  if (appointment.status === "PendingPayment" && normalized === "Confirmed") {
+  if (!allowedTransition(appointment.status, normalized)) {
+    throw new HttpError(400, "Invalid status transition");
+  }
+
+  const actor = isPatientOwner ? "Patient" : "Doctor";
+  let auditAction = `${actor} changed status to ${normalized}`;
+  if (normalized === "cancelled") {
+    auditAction = isPatientOwner ? "Patient cancelled" : "Doctor cancelled";
+  } else if (normalized === "expired") {
+    auditAction = "System expired";
+  } else if (normalized === "completed") {
+    auditAction = "Appointment completed";
+  } else if (isConfirm) {
     auditAction = "Appointment confirmed";
   }
 
-  const $set: Document = { status: normalized, updatedAt: new Date() };
+  const now = new Date();
+  const updateValues: Partial<typeof appointments.$inferInsert> = {
+    status: normalized,
+    updatedAt: now,
+  };
   if (isConfirm) {
-    const callId =
-      appointment.videoSession?.callId ||
-      `consultation_${appointment._id.toString()}`;
-    $set.videoSession = {
-      provider: "stream",
-      ...(appointment.videoSession || {}),
-      callId,
-    };
+    updateValues.videoProvider = "stream";
+    updateValues.videoCallId =
+      appointment.videoCallId || `consultation_${appointment.id}`;
   }
 
-  await appointments.updateOne(
-    { _id: appointment._id },
-    ({
-      $set,
-      $push: {
-        auditTrail: {
-          action: auditAction,
-          performedBy: isPatientOwner ? "Patient" : "Doctor",
-          from: appointment.status,
-          to: normalized,
-          at: new Date(),
-        },
-      },
-    }) as any,
-  );
+  await db.transaction(async (tx) => {
+    await tx
+      .update(appointments)
+      .set(updateValues)
+      .where(eq(appointments.id, appointment.id));
+
+    await tx.insert(appointmentAuditLogs).values({
+      appointmentId: appointment.id,
+      action: auditAction,
+      performedBy: actor,
+      fromStatus: appointment.status,
+      toStatus: normalized,
+      createdAt: now,
+    });
+  });
+
   return { message: "Status updated successfully" };
 }
 
@@ -422,24 +608,26 @@ export async function completeAppointment(
   if (String(user.role).toLowerCase() !== "doctor") {
     throw new HttpError(403, "Only doctor can complete consultation");
   }
-  if (!isValidObjectId(id)) {
-    throw new HttpError(400, "Invalid appointment id");
-  }
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const appointment = await appointments.findOne({ _id: new ObjectId(id) });
+  const appointmentId = await resolveAppointmentIdOrThrow(id);
+  const doctorIds = await resolveDoctorIdsForSession(user);
+  const db = getPg();
+
+  const [appointment] = await db
+    .select()
+    .from(appointments)
+    .where(eq(appointments.id, appointmentId))
+    .limit(1);
+
   if (!appointment) {
     throw new HttpError(404, "Appointment not found");
   }
-  const appointmentDoctorId = String(appointment.doctor);
-  if (
-    appointmentDoctorId !== user.id &&
-    !(user.doctorId && appointmentDoctorId === user.doctorId)
-  ) {
+  if (!doctorIds.includes(appointment.doctorId)) {
     throw new HttpError(
       403,
       "Only assigned doctor can complete this consultation",
     );
   }
+
   const medicines = String(body.medicines || "").trim();
   const notes = String(body.notes || "").trim();
   if (!medicines && !notes) {
@@ -448,32 +636,37 @@ export async function completeAppointment(
       "Please provide medicines or notes before completing call",
     );
   }
+
   const now = new Date();
-  await appointments.updateOne(
-    { _id: appointment._id },
-    ({
-      $set: {
+  const submittedBy =
+    (await resolvePgUserId({ id: user.id, email: user.email })) ?? user.id;
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(appointments)
+      .set({
         status: "completed",
         updatedAt: now,
+        videoEndedAt: now,
         consultationSummary: {
           medicines,
           notes,
-          submittedAt: now,
-          submittedBy: user.id,
+          submittedAt: now.toISOString(),
+          submittedBy,
         },
-        "videoSession.endedAt": now,
-      },
-      $push: {
-        auditTrail: {
-          action: "Consultation completed by doctor",
-          performedBy: "Doctor",
-          from: appointment.status,
-          to: "completed",
-          at: now,
-        },
-      },
-    }) as any,
-  );
+      })
+      .where(eq(appointments.id, appointment.id));
+
+    await tx.insert(appointmentAuditLogs).values({
+      appointmentId: appointment.id,
+      action: "Consultation completed by doctor",
+      performedBy: "Doctor",
+      fromStatus: appointment.status,
+      toStatus: "completed",
+      createdAt: now,
+    });
+  });
+
   return {
     ok: true,
     message: "Consultation completed and summary saved",
@@ -481,155 +674,152 @@ export async function completeAppointment(
 }
 
 export async function getDoctorAppointments(user: SessionUser) {
-  const candidates = [user.doctorId, user.id].filter(Boolean) as string[];
-  const ids = Array.from(new Set(candidates))
-    .filter(isValidObjectId)
-    .map((id) => new ObjectId(id));
-  if (ids.length === 0) {
+  const doctorIds = await resolveDoctorIdsForSession(user);
+  if (doctorIds.length === 0) {
     throw new HttpError(401, "Missing authenticated doctor id");
   }
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const users = await dbConnect<Document>(collections.USERS);
-  const rows = await appointments
-    .aggregate([
-      { $match: { doctor: { $in: ids } } },
-      {
-        $lookup: {
-          from: users.collectionName,
-          localField: "patient",
-          foreignField: "_id",
-          as: "patientInfo",
-        },
+
+  const db = getPg();
+  const rows = await db
+    .select({
+      appt: appointments,
+      payment: payments,
+      patient: {
+        id: users.id,
+        fullName: users.fullName,
+        email: users.email,
+        phone: users.phone,
+        profileImage: users.profileImage,
       },
-      { $unwind: { path: "$patientInfo", preserveNullAndEmptyArrays: true } },
-      { $sort: { appointmentDate: -1 } },
-    ])
-    .toArray();
+    })
+    .from(appointments)
+    .leftJoin(payments, eq(payments.appointmentId, appointments.id))
+    .leftJoin(users, eq(users.id, appointments.patientId))
+    .where(inArray(appointments.doctorId, doctorIds))
+    .orderBy(desc(appointments.appointmentDate));
 
   return {
     totalAppointments: rows.length,
-    appointments: rows.map((row) => ({
-      ...row,
-      _id: String(row._id),
-      doctor: String(row.doctor),
-      patient: String(row.patient),
-      patientInfo: row.patientInfo
+    appointments: rows.map(({ appt, payment, patient }) => ({
+      ...serializeAppointmentRow(appt, payment),
+      patientInfo: patient
         ? {
-            _id: row.patientInfo._id ? String(row.patientInfo._id) : null,
-            fullName: row.patientInfo.fullName,
-            email: row.patientInfo.email,
-            phone: row.patientInfo.phone,
-            profileImage: row.patientInfo.profileImage,
+            _id: patient.id,
+            fullName: patient.fullName,
+            email: patient.email,
+            phone: patient.phone,
+            profileImage: patient.profileImage,
           }
         : null,
     })),
   };
 }
 
-function resolveDoctorIds(user: SessionUser) {
-  return [user.doctorId, user.id]
-    .filter((id): id is string => Boolean(id) && isValidObjectId(id))
-    .map((id) => new ObjectId(id));
-}
-
 export async function getDoctorAppointmentDetail(
   user: SessionUser,
   appointmentId: string,
 ) {
-  if (!isValidObjectId(appointmentId)) {
-    throw new HttpError(400, "Invalid appointment id");
-  }
-  const ids = resolveDoctorIds(user);
-  if (ids.length === 0) {
+  const pgAppointmentId = await resolveAppointmentIdOrThrow(appointmentId);
+  const doctorIds = await resolveDoctorIdsForSession(user);
+  if (doctorIds.length === 0) {
     throw new HttpError(401, "Missing authenticated doctor id");
   }
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const followUps = await dbConnect<Document>(collections.FOLLOW_UPS);
-  const users = await dbConnect<Document>(collections.USERS);
-  const rows = await appointments
-    .aggregate([
-      {
-        $match: {
-          _id: new ObjectId(appointmentId),
-          doctor: { $in: ids },
-        },
+
+  const db = getPg();
+  const [row] = await db
+    .select({
+      appt: appointments,
+      payment: payments,
+      patient: {
+        id: users.id,
+        fullName: users.fullName,
+        email: users.email,
+        phone: users.phone,
+        profileImage: users.profileImage,
       },
-      {
-        $lookup: {
-          from: users.collectionName,
-          localField: "patient",
-          foreignField: "_id",
-          as: "patientInfo",
-        },
-      },
-      { $unwind: { path: "$patientInfo", preserveNullAndEmptyArrays: true } },
-    ])
-    .toArray();
-  const appointment = rows[0];
-  if (!appointment) {
+    })
+    .from(appointments)
+    .leftJoin(payments, eq(payments.appointmentId, appointments.id))
+    .leftJoin(users, eq(users.id, appointments.patientId))
+    .where(
+      and(
+        eq(appointments.id, pgAppointmentId),
+        inArray(appointments.doctorId, doctorIds),
+      ),
+    )
+    .limit(1);
+
+  if (!row) {
     throw new HttpError(404, "Appointment");
   }
 
-  const appointmentDate = appointment.appointmentDate
-    ? new Date(appointment.appointmentDate)
-    : null;
-  const joinFrom = appointment.videoSession?.joinFrom
-    ? new Date(appointment.videoSession.joinFrom)
-    : appointmentDate
-      ? new Date(appointmentDate.getTime() - 10 * 60 * 1000)
-      : null;
-  const joinUntil = appointment.videoSession?.joinUntil
-    ? new Date(appointment.videoSession.joinUntil)
-    : appointmentDate
-      ? new Date(appointmentDate.getTime() + 60 * 60 * 1000)
-      : null;
+  const { appt, payment, patient } = row;
+  const [followUpRows, auditRows] = await Promise.all([
+    db
+      .select()
+      .from(followUps)
+      .where(
+        and(
+          eq(followUps.appointmentId, pgAppointmentId),
+          inArray(followUps.doctorId, doctorIds),
+        ),
+      )
+      .orderBy(desc(followUps.createdAt))
+      .limit(20),
+    db
+      .select()
+      .from(appointmentAuditLogs)
+      .where(eq(appointmentAuditLogs.appointmentId, pgAppointmentId))
+      .orderBy(asc(appointmentAuditLogs.createdAt)),
+  ]);
+
+  const joinFrom =
+    appt.videoJoinFrom ??
+    new Date(appt.appointmentDate.getTime() - 10 * 60 * 1000);
+  const joinUntil =
+    appt.videoJoinUntil ??
+    new Date(appt.appointmentDate.getTime() + 60 * 60 * 1000);
   const now = Date.now();
-  const followUpRows = await followUps
-    .find({
-      appointmentId: new ObjectId(appointmentId),
-      doctorId: { $in: ids },
-    })
-    .sort({ createdAt: -1 })
-    .limit(20)
-    .toArray();
 
   return {
     appointment: {
-      ...appointment,
-      _id: String(appointment._id),
-      doctor: String(appointment.doctor),
-      patient: String(appointment.patient),
+      ...serializeAppointmentRow(appt, payment),
+      patientInfo: patient
+        ? {
+            _id: patient.id,
+            fullName: patient.fullName,
+            email: patient.email,
+            phone: patient.phone,
+            profileImage: patient.profileImage,
+          }
+        : null,
+      auditTrail: auditRows.map((a) => ({
+        action: a.action,
+        performedBy: a.performedBy,
+        from: a.fromStatus,
+        to: a.toStatus,
+        at: a.createdAt.toISOString(),
+      })),
     },
     followUps: followUpRows.map((item) => ({
-      _id: String(item._id),
-      instructions: String(item.instructions || "").trim(),
-      notes: String(item.notes || "").trim(),
-      nextVisitAt: item.nextVisitAt
-        ? new Date(item.nextVisitAt).toISOString()
-        : null,
-      priority: String(item.priority || "routine"),
-      createdAt: item.createdAt
-        ? new Date(item.createdAt).toISOString()
-        : null,
-      updatedAt: item.updatedAt
-        ? new Date(item.updatedAt).toISOString()
-        : null,
-      createdByUserId: item.createdByUserId
-        ? String(item.createdByUserId)
-        : null,
+      _id: item.id,
+      instructions: item.instructions.trim(),
+      notes: item.notes.trim(),
+      nextVisitAt: item.nextVisitAt?.toISOString() ?? null,
+      priority: item.priority,
+      createdAt: item.createdAt.toISOString(),
+      updatedAt: item.updatedAt.toISOString(),
+      createdByUserId: item.createdByUserId,
     })),
     videoReadiness: {
-      provider: appointment.videoSession?.provider || "unknown",
-      callId: appointment.videoSession?.callId || null,
-      meetingLink: appointment.videoSession?.meetingLink || null,
-      hasCallId: Boolean(appointment.videoSession?.callId),
-      hasMeetingLink: Boolean(appointment.videoSession?.meetingLink),
-      joinFrom: joinFrom?.toISOString() || null,
-      joinUntil: joinUntil?.toISOString() || null,
-      canJoinNow:
-        Boolean(joinFrom && joinUntil) &&
-        now >= joinFrom!.getTime() &&
-        now <= joinUntil!.getTime(),
+      provider: appt.videoProvider || "unknown",
+      callId: appt.videoCallId,
+      meetingLink: appt.videoMeetingLink,
+      hasCallId: Boolean(appt.videoCallId),
+      hasMeetingLink: Boolean(appt.videoMeetingLink),
+      joinFrom: joinFrom.toISOString(),
+      joinUntil: joinUntil.toISOString(),
+      canJoinNow: now >= joinFrom.getTime() && now <= joinUntil.getTime(),
     },
   };
 }
@@ -638,46 +828,51 @@ export async function getDoctorPatientHistory(
   user: SessionUser,
   patientId: string,
 ) {
-  if (!isValidObjectId(patientId)) {
+  const pgPatientId = await resolvePgUserId({ id: patientId });
+  if (!pgPatientId) {
     throw new HttpError(400, "Invalid patient id");
   }
-  const ids = resolveDoctorIds(user);
-  if (ids.length === 0) {
+  const doctorIds = await resolveDoctorIdsForSession(user);
+  if (doctorIds.length === 0) {
     throw new HttpError(401, "Missing authenticated doctor id");
   }
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const users = await dbConnect<Document>(collections.USERS);
-  const rows = await appointments
-    .aggregate([
-      {
-        $match: {
-          patient: new ObjectId(patientId),
-          doctor: { $in: ids },
-        },
-      },
-      {
-        $lookup: {
-          from: users.collectionName,
-          localField: "patient",
-          foreignField: "_id",
-          as: "patientInfo",
-        },
-      },
-      { $unwind: { path: "$patientInfo", preserveNullAndEmptyArrays: true } },
-      { $sort: { appointmentDate: -1 } },
-      { $limit: 20 },
-    ])
-    .toArray();
-  const first = rows[0];
+
+  const db = getPg();
+  const [patientRow] = await db
+    .select({
+      id: users.id,
+      fullName: users.fullName,
+      email: users.email,
+      phone: users.phone,
+      gender: users.gender,
+      age: users.age,
+      profileImage: users.profileImage,
+    })
+    .from(users)
+    .where(eq(users.id, pgPatientId))
+    .limit(1);
+
+  const rows = await db
+    .select({
+      appt: appointments,
+      payment: payments,
+    })
+    .from(appointments)
+    .leftJoin(payments, eq(payments.appointmentId, appointments.id))
+    .where(
+      and(
+        eq(appointments.patientId, pgPatientId),
+        inArray(appointments.doctorId, doctorIds),
+      ),
+    )
+    .orderBy(desc(appointments.appointmentDate))
+    .limit(20);
+
   return {
-    patient: first?.patientInfo
-      ? { ...first.patientInfo, _id: String(first.patientInfo._id) }
+    patient: patientRow
+      ? { ...patientRow, _id: patientRow.id }
       : null,
-    history: rows.map((row) => ({
-      ...row,
-      _id: String(row._id),
-      patientInfo: undefined,
-    })),
+    history: rows.map(({ appt, payment }) => serializeAppointmentRow(appt, payment)),
   };
 }
 
@@ -691,14 +886,13 @@ export async function saveDoctorFollowUp(
     nextVisitAt?: string | null;
   },
 ) {
-  if (!isValidObjectId(appointmentId)) {
-    throw new HttpError(400, "Invalid appointment id");
-  }
+  const pgAppointmentId = await resolveAppointmentIdOrThrow(appointmentId);
   const instructions = String(body.instructions || "").trim();
   const notes = String(body.notes || "").trim();
   if (!instructions && !notes) {
     throw new HttpError(400, "At least instructions or notes must be provided");
   }
+
   let nextVisitAt: Date | null = null;
   if (body.nextVisitAt) {
     nextVisitAt = parseUtcDate(body.nextVisitAt);
@@ -706,75 +900,104 @@ export async function saveDoctorFollowUp(
       throw new HttpError(400, "Invalid next visit date");
     }
   }
-  const ids = resolveDoctorIds(user);
-  if (ids.length === 0) {
+
+  const doctorIds = await resolveDoctorIdsForSession(user);
+  if (doctorIds.length === 0) {
     throw new HttpError(401, "Missing authenticated doctor id");
   }
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const followUps = await dbConnect<Document>(collections.FOLLOW_UPS);
-  const appointment = await appointments.findOne({
-    _id: new ObjectId(appointmentId),
-    doctor: { $in: ids },
-  });
+
+  const db = getPg();
+  const [appointment] = await db
+    .select()
+    .from(appointments)
+    .where(
+      and(
+        eq(appointments.id, pgAppointmentId),
+        inArray(appointments.doctorId, doctorIds),
+      ),
+    )
+    .limit(1);
+
   if (!appointment) {
     throw new HttpError(404, "Appointment");
   }
-  const now = new Date();
-  await followUps.insertOne({
-    appointmentId: appointment._id,
-    doctorId: appointment.doctor,
-    patientId: appointment.patient,
-    instructions,
-    notes,
-    priority: body.priority || "routine",
-    nextVisitAt,
-    createdAt: now,
-    updatedAt: now,
-    createdByUserId: user.id,
+
+  const createdByUserId = await resolvePgUserId({
+    id: user.id,
+    email: user.email,
   });
-  await appointments.updateOne(
-    { _id: appointment._id },
-    ({
-      $set: { updatedAt: now },
-      $push: {
-        auditTrail: {
-          action: "Doctor follow-up saved",
-          performedBy: "Doctor",
-          from: appointment.status,
-          to: appointment.status,
-          at: now,
-        },
-      },
-    }) as any,
-  );
+  const now = new Date();
+
+  await db.transaction(async (tx) => {
+    await tx.insert(followUps).values({
+      appointmentId: appointment.id,
+      doctorId: appointment.doctorId,
+      patientId: appointment.patientId,
+      instructions,
+      notes,
+      priority: body.priority || "routine",
+      nextVisitAt,
+      createdByUserId,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    await tx
+      .update(appointments)
+      .set({ updatedAt: now })
+      .where(eq(appointments.id, appointment.id));
+
+    await tx.insert(appointmentAuditLogs).values({
+      appointmentId: appointment.id,
+      action: "Doctor follow-up saved",
+      performedBy: "Doctor",
+      fromStatus: appointment.status,
+      toStatus: appointment.status,
+      createdAt: now,
+    });
+  });
+
   return { saved: true };
 }
 
 export async function expirePatientAppointments(patientId: string) {
-  if (!isValidObjectId(patientId)) {
+  const pgPatientId = await resolvePgUserId({ id: patientId });
+  if (!pgPatientId) {
     throw new HttpError(400, "Invalid patient id");
   }
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  await appointments.updateMany(
-    {
-      patient: new ObjectId(patientId),
-      status: "PendingPayment",
-      paymentStatus: "unpaid",
-      createdAt: { $lte: new Date(Date.now() - 15 * 60 * 1000) },
-    },
-    ({
-      $set: { status: "Expired", updatedAt: new Date() },
-      $push: {
-        auditTrail: {
+
+  const db = getPg();
+  const now = new Date();
+  const cutoff = new Date(Date.now() - 15 * 60 * 1000);
+
+  await db.transaction(async (tx) => {
+    const expired = await tx
+      .update(appointments)
+      .set({ status: "expired", updatedAt: now })
+      .where(
+        and(
+          eq(appointments.patientId, pgPatientId),
+          eq(appointments.status, "pending_payment"),
+          eq(appointments.paymentStatus, "unpaid"),
+          lt(appointments.createdAt, cutoff),
+        ),
+      )
+      .returning({ id: appointments.id });
+
+    if (expired.length > 0) {
+      await tx.insert(appointmentAuditLogs).values(
+        expired.map((row) => ({
+          appointmentId: row.id,
           action: "Auto Expired",
           performedBy: "System",
-          from: "PendingPayment",
-          to: "Expired",
-          at: new Date(),
-        },
-      },
-    }) as any,
-  );
+          fromStatus: "pending_payment",
+          toStatus: "expired",
+          createdAt: now,
+        })),
+      );
+    }
+  });
+
   return { success: true };
 }
 
@@ -783,63 +1006,92 @@ export async function getPatientAppointments(
   tab?: string,
   limit?: number,
 ) {
-  if (!isValidObjectId(patientId)) {
+  const pgPatientId = await resolvePgUserId({ id: patientId });
+  if (!pgPatientId) {
     throw new HttpError(400, "Invalid patient id");
   }
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
+
+  const db = getPg();
   const statuses =
     tab && TAB_STATUSES[tab] ? TAB_STATUSES[tab] : VISIBLE_STATUSES;
-  const pipeline: Document[] = [
-    { $match: { patient: new ObjectId(patientId), status: { $in: statuses } } },
-    {
-      $lookup: {
-        from: "doctors",
-        localField: "doctor",
-        foreignField: "_id",
-        as: "doctorInfo",
+  const orderCol =
+    tab === "upcoming"
+      ? asc(appointments.appointmentDate)
+      : desc(appointments.appointmentDate);
+
+  const baseQuery = db
+    .select({
+      appt: appointments,
+      payment: payments,
+      doctor: {
+        id: doctors.id,
+        fullName: doctors.fullName,
+        specialization: doctors.specialization,
+        profileImage: doctors.profileImage,
+        consultationFee: doctors.consultationFee,
       },
+    })
+    .from(appointments)
+    .innerJoin(doctors, eq(doctors.id, appointments.doctorId))
+    .leftJoin(payments, eq(payments.appointmentId, appointments.id))
+    .where(
+      and(
+        eq(appointments.patientId, pgPatientId),
+        inArray(appointments.status, statuses),
+      ),
+    )
+    .orderBy(orderCol);
+
+  const rows =
+    limit && limit > 0 ? await baseQuery.limit(Math.min(limit, 100)) : await baseQuery;
+
+  return rows.map(({ appt, payment, doctor }) => ({
+    ...serializeAppointmentRow(appt, payment),
+    doctorInfo: {
+      _id: doctor.id,
+      fullName: doctor.fullName,
+      specialization: doctor.specialization,
+      profileImage: doctor.profileImage,
+      consultationFee: Number(doctor.consultationFee),
     },
-    { $unwind: "$doctorInfo" },
-    { $sort: tab === "upcoming" ? { appointmentDate: 1 } : { appointmentDate: -1 } },
-  ];
-  if (limit && limit > 0) pipeline.push({ $limit: limit });
-  const rows = await appointments.aggregate(pipeline).toArray();
-  return rows.map((row) => ({
-    ...row,
-    _id: String(row._id),
-    doctorName: row.doctorInfo?.fullName,
-    specialization: row.doctorInfo?.specialization,
+    doctorName: doctor.fullName,
+    specialization: doctor.specialization,
   }));
 }
 
 export async function getPatientAppointmentCounts(patientId: string) {
-  if (!isValidObjectId(patientId)) {
+  const pgPatientId = await resolvePgUserId({ id: patientId });
+  if (!pgPatientId) {
     throw new HttpError(400, "Invalid patient id");
   }
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const rows = await appointments
-    .aggregate([
-      {
-        $match: {
-          patient: new ObjectId(patientId),
-          status: { $in: VISIBLE_STATUSES },
-        },
-      },
-      { $group: { _id: "$status", count: { $sum: 1 } } },
-    ])
-    .toArray();
-  const counts = new Map(
-    rows.map((row) => [String(row._id), Number(row.count)]),
-  );
+
+  const db = getPg();
+  const rows = await db
+    .select({
+      status: appointments.status,
+      count: sql<number>`count(*)::int`,
+    })
+    .from(appointments)
+    .where(
+      and(
+        eq(appointments.patientId, pgPatientId),
+        inArray(appointments.status, VISIBLE_STATUSES),
+      ),
+    )
+    .groupBy(appointments.status);
+
+  const counts = new Map(rows.map((r) => [r.status, Number(r.count)]));
   const countTab = (tab: string) =>
     (TAB_STATUSES[tab] || []).reduce(
       (sum, status) => sum + (counts.get(status) || 0),
       0,
     );
+
   const upcoming = countTab("upcoming");
   const completed = countTab("completed");
   const cancelled = countTab("cancelled");
   const noShow = countTab("no-show");
+
   return {
     upcoming,
     completed,
@@ -853,202 +1105,240 @@ export async function getPatientAppointmentDetail(
   patientId: string,
   appointmentId: string,
 ) {
-  if (!isValidObjectId(patientId) || !isValidObjectId(appointmentId)) {
+  const pgPatientId = await resolvePgUserId({ id: patientId });
+  if (!pgPatientId) {
     throw new HttpError(400, "Invalid appointment or patient id");
   }
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const rows = await appointments
-    .aggregate([
-      {
-        $match: {
-          _id: new ObjectId(appointmentId),
-          patient: new ObjectId(patientId),
-        },
+  const pgAppointmentId = await resolveAppointmentIdOrThrow(appointmentId);
+  const db = getPg();
+
+  const [row] = await db
+    .select({
+      appt: appointments,
+      payment: payments,
+      doctor: {
+        id: doctors.id,
+        fullName: doctors.fullName,
+        email: doctors.email,
+        phone: doctors.phone,
+        specialization: doctors.specialization,
+        profileImage: doctors.profileImage,
+        consultationFee: doctors.consultationFee,
       },
-      {
-        $lookup: {
-          from: "doctors",
-          localField: "doctor",
-          foreignField: "_id",
-          as: "doctorInfo",
-        },
-      },
-      { $unwind: "$doctorInfo" },
-    ])
-    .toArray();
-  if (!rows[0]) return null;
-  return { ...rows[0], _id: String(rows[0]._id) };
+    })
+    .from(appointments)
+    .innerJoin(doctors, eq(doctors.id, appointments.doctorId))
+    .leftJoin(payments, eq(payments.appointmentId, appointments.id))
+    .where(
+      and(
+        eq(appointments.id, pgAppointmentId),
+        eq(appointments.patientId, pgPatientId),
+      ),
+    )
+    .limit(1);
+
+  if (!row) return null;
+
+  return {
+    ...serializeAppointmentRow(row.appt, row.payment),
+    doctorInfo: {
+      _id: row.doctor.id,
+      fullName: row.doctor.fullName,
+      email: row.doctor.email,
+      phone: row.doctor.phone,
+      specialization: row.doctor.specialization,
+      profileImage: row.doctor.profileImage,
+      consultationFee: Number(row.doctor.consultationFee),
+    },
+  };
 }
 
 export async function getDoctorPatients(user: SessionUser) {
-  const ids = resolveDoctorIds(user);
-  if (ids.length === 0) {
+  const doctorIds = await resolveDoctorIdsForSession(user);
+  if (doctorIds.length === 0) {
     throw new HttpError(401, "Missing authenticated doctor id");
   }
-  const doctorId = ids[0];
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const followUps = await dbConnect<Document>(collections.FOLLOW_UPS);
+  const doctorId = doctorIds[0];
+  const db = getPg();
+  const now = new Date();
 
-  const [active, past, followUpRows] = await Promise.all([
-    appointments
-      .aggregate([
-        {
-          $match: {
-            doctor: doctorId,
-            appointmentDate: { $gte: new Date() },
-            status: { $in: ["Approved", "Confirmed"] },
-          },
-        },
-        { $sort: { appointmentDate: -1 } },
-        {
-          $lookup: {
-            from: "users",
-            localField: "patient",
-            foreignField: "_id",
-            as: "patient",
-          },
-        },
-        { $unwind: "$patient" },
-        {
-          $group: {
-            _id: "$patient._id",
-            fullName: { $first: "$patient.fullName" },
-            email: { $first: "$patient.email" },
-            phone: { $first: "$patient.phone" },
-            profileImage: { $first: "$patient.profileImage" },
-            nextAppointment: { $min: "$appointmentDate" },
-            totalUpcoming: { $sum: 1 },
-            lastSymptoms: { $first: "$symptoms" },
-            lastConsultationType: { $first: "$consultationType" },
-            hasVideoConsultation: {
-              $max: {
-                $cond: [
-                  {
-                    $eq: [
-                      { $toLower: { $ifNull: ["$consultationType", ""] } },
-                      "video",
-                    ],
-                  },
-                  1,
-                  0,
-                ],
-              },
-            },
-            nextVideoAppointment: {
-              $min: {
-                $cond: [
-                  {
-                    $eq: [
-                      { $toLower: { $ifNull: ["$consultationType", ""] } },
-                      "video",
-                    ],
-                  },
-                  "$appointmentDate",
-                  new Date("9999-12-31T00:00:00.000Z"),
-                ],
-              },
-            },
-          },
-        },
-        { $sort: { nextAppointment: 1 } },
-      ])
-      .toArray(),
-    appointments
-      .aggregate([
-        {
-          $match: {
-            doctor: doctorId,
-            appointmentDate: { $lt: new Date() },
-          },
-        },
-        { $sort: { appointmentDate: -1 } },
-        {
-          $lookup: {
-            from: "users",
-            localField: "patient",
-            foreignField: "_id",
-            as: "patient",
-          },
-        },
-        { $unwind: "$patient" },
-        {
-          $group: {
-            _id: "$patient._id",
-            fullName: { $first: "$patient.fullName" },
-            email: { $first: "$patient.email" },
-            phone: { $first: "$patient.phone" },
-            profileImage: { $first: "$patient.profileImage" },
-            lastVisit: { $max: "$appointmentDate" },
-            totalVisits: { $sum: 1 },
-            lastSymptoms: { $first: "$symptoms" },
-            lastConsultationType: { $first: "$consultationType" },
-          },
-        },
-        { $sort: { lastVisit: -1 } },
-      ])
-      .toArray(),
-    followUps
-      .find({ doctorId })
-      .project({ patientId: 1, nextVisitAt: 1 })
-      .toArray(),
+  const [activeRows, pastRows, followUpRows] = await Promise.all([
+    db
+      .select({
+        patientId: users.id,
+        fullName: users.fullName,
+        email: users.email,
+        phone: users.phone,
+        profileImage: users.profileImage,
+        appointmentDate: appointments.appointmentDate,
+        symptoms: appointments.symptoms,
+        consultationType: appointments.consultationType,
+      })
+      .from(appointments)
+      .innerJoin(users, eq(users.id, appointments.patientId))
+      .where(
+        and(
+          eq(appointments.doctorId, doctorId),
+          gte(appointments.appointmentDate, now),
+          inArray(appointments.status, ["approved", "confirmed"]),
+        ),
+      )
+      .orderBy(asc(appointments.appointmentDate)),
+    db
+      .select({
+        patientId: users.id,
+        fullName: users.fullName,
+        email: users.email,
+        phone: users.phone,
+        profileImage: users.profileImage,
+        appointmentDate: appointments.appointmentDate,
+        symptoms: appointments.symptoms,
+        consultationType: appointments.consultationType,
+      })
+      .from(appointments)
+      .innerJoin(users, eq(users.id, appointments.patientId))
+      .where(
+        and(
+          eq(appointments.doctorId, doctorId),
+          lt(appointments.appointmentDate, now),
+        ),
+      )
+      .orderBy(desc(appointments.appointmentDate)),
+    db
+      .select({
+        patientId: followUps.patientId,
+        nextVisitAt: followUps.nextVisitAt,
+      })
+      .from(followUps)
+      .where(eq(followUps.doctorId, doctorId)),
   ]);
 
-  const now = Date.now();
+  const nowMs = now.getTime();
   const metrics = new Map<
     string,
-    { followUpDueCount: number; followUpOverdueCount: number; nextFollowUpAt: Date | null }
+    {
+      followUpDueCount: number;
+      followUpOverdueCount: number;
+      nextFollowUpAt: Date | null;
+    }
   >();
+
   for (const row of followUpRows) {
-    const patientId = row.patientId ? String(row.patientId) : "";
-    if (!patientId) continue;
-    const current = metrics.get(patientId) || {
+    const current = metrics.get(row.patientId) || {
       followUpDueCount: 0,
       followUpOverdueCount: 0,
       nextFollowUpAt: null,
     };
-    const visitDate = row.nextVisitAt ? new Date(row.nextVisitAt) : null;
-    if (visitDate && !Number.isNaN(visitDate.getTime())) {
-      const visitTs = visitDate.getTime();
-      if (visitTs < now - 24 * 60 * 60 * 1000) {
+    if (row.nextVisitAt) {
+      const visitTs = row.nextVisitAt.getTime();
+      if (visitTs < nowMs - 24 * 60 * 60 * 1000) {
         current.followUpOverdueCount += 1;
-      } else if (visitTs <= now) {
+      } else if (visitTs <= nowMs) {
         current.followUpDueCount += 1;
       }
       if (
-        visitTs > now &&
-        (!current.nextFollowUpAt ||
-          visitTs < current.nextFollowUpAt.getTime())
+        visitTs > nowMs &&
+        (!current.nextFollowUpAt || visitTs < current.nextFollowUpAt.getTime())
       ) {
-        current.nextFollowUpAt = visitDate;
+        current.nextFollowUpAt = row.nextVisitAt;
       }
     }
-    metrics.set(patientId, current);
+    metrics.set(row.patientId, current);
   }
 
-  const merge = (rows: Document[]) =>
-    rows.map((row) => {
-      const followUp = metrics.get(String(row._id));
+  const activeMap = new Map<
+    string,
+    {
+      _id: string;
+      fullName: string | null;
+      email: string;
+      phone: string | null;
+      profileImage: string | null;
+      nextAppointment: Date;
+      totalUpcoming: number;
+      lastSymptoms: string;
+      lastConsultationType: string;
+      hasVideoConsultation: boolean;
+      nextVideoAppointment: Date | null;
+    }
+  >();
+  for (const row of activeRows) {
+    const existing = activeMap.get(row.patientId);
+    const isVideo = row.consultationType === "video";
+    if (!existing) {
+      activeMap.set(row.patientId, {
+        _id: row.patientId,
+        fullName: row.fullName,
+        email: row.email,
+        phone: row.phone,
+        profileImage: row.profileImage,
+        nextAppointment: row.appointmentDate,
+        totalUpcoming: 1,
+        lastSymptoms: row.symptoms,
+        lastConsultationType: row.consultationType,
+        hasVideoConsultation: isVideo,
+        nextVideoAppointment: isVideo ? row.appointmentDate : null,
+      });
+    } else {
+      existing.totalUpcoming += 1;
+      if (isVideo) {
+        existing.hasVideoConsultation = true;
+        if (
+          !existing.nextVideoAppointment ||
+          row.appointmentDate < existing.nextVideoAppointment
+        ) {
+          existing.nextVideoAppointment = row.appointmentDate;
+        }
+      }
+    }
+  }
+
+  const pastMap = new Map<
+    string,
+    {
+      _id: string;
+      fullName: string | null;
+      email: string;
+      phone: string | null;
+      profileImage: string | null;
+      lastVisit: Date;
+      totalVisits: number;
+      lastSymptoms: string;
+      lastConsultationType: string;
+    }
+  >();
+  for (const row of pastRows) {
+    const existing = pastMap.get(row.patientId);
+    if (!existing) {
+      pastMap.set(row.patientId, {
+        _id: row.patientId,
+        fullName: row.fullName,
+        email: row.email,
+        phone: row.phone,
+        profileImage: row.profileImage,
+        lastVisit: row.appointmentDate,
+        totalVisits: 1,
+        lastSymptoms: row.symptoms,
+        lastConsultationType: row.consultationType,
+      });
+    } else {
+      existing.totalVisits += 1;
+    }
+  }
+
+  const withMetrics = <T extends { _id: string }>(items: T[]) =>
+    items.map((item) => {
+      const m = metrics.get(item._id);
       return {
-        ...row,
-        _id: String(row._id),
-        followUpDueCount: followUp?.followUpDueCount || 0,
-        followUpOverdueCount: followUp?.followUpOverdueCount || 0,
-        nextFollowUpAt: followUp?.nextFollowUpAt || null,
+        ...item,
+        followUpDueCount: m?.followUpDueCount || 0,
+        followUpOverdueCount: m?.followUpOverdueCount || 0,
+        nextFollowUpAt: m?.nextFollowUpAt ?? null,
       };
     });
 
   return {
-    active: merge(
-      active.map((row) => ({
-        ...row,
-        hasVideoConsultation: Boolean(row.hasVideoConsultation),
-        nextVideoAppointment:
-          row.nextVideoAppointment &&
-          new Date(row.nextVideoAppointment).getFullYear() < 9000
-            ? row.nextVideoAppointment
-            : null,
-      })),
-    ),
-    past: merge(past),
+    active: withMetrics(Array.from(activeMap.values())),
+    past: withMetrics(Array.from(pastMap.values())),
   };
 }

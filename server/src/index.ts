@@ -1,6 +1,7 @@
 import { createApp } from "./app.js";
 import { loadEnv } from "./config/env.js";
 import { closeMongo } from "./db/mongo.js";
+import { closePostgres } from "./db/postgres.js";
 
 const env = loadEnv();
 const app = createApp({ env });
@@ -15,7 +16,10 @@ const server = app.listen(env.PORT, host, () => {
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     server.close(async () => {
-      await closeMongo().catch(() => undefined);
+      await Promise.all([
+        closeMongo().catch(() => undefined),
+        closePostgres().catch(() => undefined),
+      ]);
       process.exit(0);
     });
   });

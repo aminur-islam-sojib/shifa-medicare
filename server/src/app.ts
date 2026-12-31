@@ -1,6 +1,7 @@
 import express, { type Express } from "express";
 import type { Env } from "./config/env.js";
 import { configureMongo } from "./db/mongo.js";
+import { configurePostgres } from "./db/postgres.js";
 import type { SendEmailOptions } from "./lib/email.js";
 import { createAuthMiddleware } from "./middleware/auth.js";
 import { errorHandler, notFoundHandler } from "./middleware/error-handler.js";
@@ -41,6 +42,7 @@ export function createApp({
   registerRoutes,
 }: AppDependencies): Express {
   configureMongo(env);
+  configurePostgres(env);
   const app = express();
   const auth = createAuthMiddleware(env.NEXTAUTH_SECRET);
 

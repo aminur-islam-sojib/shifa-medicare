@@ -12,7 +12,10 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:push": "drizzle-kit push",
-    "db:studio": "drizzle-kit studio"
+    "db:studio": "drizzle-kit studio",
+    "migrate:mongo-to-pg": "node --experimental-strip-types src/scripts/migrate-mongo-to-pg.ts",
+    "migrate:dry-run": "node --experimental-strip-types src/scripts/migrate-mongo-to-pg.ts --dry-run",
+    "migrate:verify": "node --experimental-strip-types src/scripts/migrate-mongo-to-pg.ts --verify"
   },
   "dependencies": {
     "@stream-io/node-sdk": "^0.7.44",

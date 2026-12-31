@@ -1,7 +1,14 @@
-import { ObjectId, type Document } from "mongodb";
-import { collections, dbConnect } from "../../db/mongo.js";
-import { HttpError } from "../../middleware/error-handler.js";
+import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { isMongoObjectId, isUuid, resolvePgUserId } from "../../db/id.js";
+import { getPg } from "../../db/postgres.js";
+import {
+  appointments,
+  doctors,
+  payments,
+  users,
+} from "../../db/schema/index.js";
 import type { SessionUser } from "../../middleware/auth.js";
+import { HttpError } from "../../middleware/error-handler.js";
 
 export type ReportRangeKey = "7d" | "30d" | "90d";
 
@@ -20,171 +27,51 @@ function resolveRange(value: unknown) {
   return { key, start, end };
 }
 
-function normalizeStatus() {
-  const status = {
-    $toLower: { $trim: { input: { $ifNull: ["$status", ""] } } },
-  };
-  return {
-    $switch: {
-      branches: [
-        {
-          case: { $in: [status, ["complete", "completed"]] },
-          then: "completed",
-        },
-        {
-          case: { $in: [status, ["cancelled", "canceled", "expired"]] },
-          then: "cancelled",
-        },
-        {
-          case: { $in: [status, ["no-show", "noshow", "no show"]] },
-          then: "noShow",
-        },
-      ],
-      default: "other",
-    },
-  };
+function round2(n: number) {
+  return Math.round(n * 100) / 100;
 }
 
-function dateValue(field: string) {
-  const path = `$${field}`;
-  return {
-    $switch: {
-      branches: [
-        { case: { $eq: [{ $type: path }, "date"] }, then: path },
-        {
-          case: { $eq: [{ $type: path }, "string"] },
-          then: {
-            $dateFromString: {
-              dateString: { $trim: { input: path } },
-              onError: null,
-              onNull: null,
-            },
-          },
-        },
-      ],
-      default: null,
-    },
-  };
-}
+async function resolveDoctorIdsForReports(user: SessionUser): Promise<string[]> {
+  const db = getPg();
+  const ids = new Set<string>();
 
-function normalizationFields() {
-  const status = normalizeStatus();
-  const consultationDate = {
-    $ifNull: [
-      dateValue("appointmentDate"),
-      dateValue("updatedAt"),
-      dateValue("createdAt"),
-    ],
-  };
-  const completionDate = {
-    $ifNull: [
-      dateValue("payment.completedAt"),
-      dateValue("updatedAt"),
-      dateValue("appointmentDate"),
-      dateValue("createdAt"),
-    ],
-  };
-  const amount = {
-    $convert: { input: "$payment.amount", to: "double", onError: 0, onNull: 0 },
-  };
-  const doctorAmount = {
-    $cond: [
-      {
-        $gt: [
-          {
-            $convert: {
-              input: "$payment.distribution.doctorAmount",
-              to: "double",
-              onError: 0,
-              onNull: 0,
-            },
-          },
-          0,
-        ],
-      },
-      {
-        $convert: {
-          input: "$payment.distribution.doctorAmount",
-          to: "double",
-          onError: 0,
-          onNull: 0,
-        },
-      },
-      { $multiply: [amount, 0.8] },
-    ],
-  };
-  const platformAmount = {
-    $cond: [
-      {
-        $gt: [
-          {
-            $convert: {
-              input: "$payment.distribution.platformAmount",
-              to: "double",
-              onError: 0,
-              onNull: 0,
-            },
-          },
-          0,
-        ],
-      },
-      {
-        $convert: {
-          input: "$payment.distribution.platformAmount",
-          to: "double",
-          onError: 0,
-          onNull: 0,
-        },
-      },
-      { $multiply: [amount, 0.2] },
-    ],
-  };
-  return {
-    statusBucket: status,
-    consultationDate,
-    completionDate,
-    reportDate: {
-      $switch: {
-        branches: [
-          { case: { $eq: [status, "completed"] }, then: completionDate },
-          { case: { $eq: [status, "noShow"] }, then: { $ifNull: [dateValue("videoSession.endedAt"), completionDate, consultationDate] } },
-          { case: { $eq: [status, "cancelled"] }, then: { $ifNull: [dateValue("updatedAt"), completionDate, consultationDate] } },
-        ],
-        default: consultationDate,
-      },
-    },
-    grossAmount: amount,
-    doctorEarningAmount: doctorAmount,
-    platformEarningAmount: platformAmount,
-    durationSeconds: {
-      $convert: {
-        input: "$videoSession.durationSeconds",
-        to: "double",
-        onError: null,
-        onNull: null,
-      },
-    },
-  };
-}
+  if (user.doctorId) {
+    const raw = user.doctorId.trim();
+    if (isUuid(raw)) {
+      ids.add(raw);
+    } else if (isMongoObjectId(raw)) {
+      const [row] = await db
+        .select({ id: doctors.id })
+        .from(doctors)
+        .where(eq(doctors.mongoId, raw))
+        .limit(1);
+      if (row) ids.add(row.id);
+    }
+  }
 
-function doctorScope(user: SessionUser) {
-  const candidates = [user.doctorId, user.id]
-    .filter((value): value is string => Boolean(value))
-    .map(String);
-  const objectIds = candidates
-    .filter((value) => ObjectId.isValid(value))
-    .map((value) => new ObjectId(value));
-  if (candidates.length === 0) {
+  const pgUserId = await resolvePgUserId({ id: user.id, email: user.email });
+  if (pgUserId) {
+    const [byUser] = await db
+      .select({ id: doctors.id })
+      .from(doctors)
+      .where(eq(doctors.userId, pgUserId))
+      .limit(1);
+    if (byUser) ids.add(byUser.id);
+  }
+
+  if (ids.size === 0 && user.email) {
+    const [byEmail] = await db
+      .select({ id: doctors.id })
+      .from(doctors)
+      .where(eq(doctors.email, user.email.trim().toLowerCase()))
+      .limit(1);
+    if (byEmail) ids.add(byEmail.id);
+  }
+
+  if (ids.size === 0) {
     throw new HttpError(401, "Missing authenticated doctor id");
   }
-  return {
-    $or: [
-      { doctor: { $in: objectIds } },
-      { doctor: { $in: candidates } },
-      { doctorId: { $in: objectIds } },
-      { doctorId: { $in: candidates } },
-    ],
-  };
+  return Array.from(ids);
 }
 
 export async function getDoctorReportsOverview(
@@ -192,44 +79,43 @@ export async function getDoctorReportsOverview(
   rawRange: unknown,
 ) {
   const range = resolveRange(rawRange);
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const rows = await appointments.aggregate([
-    { $match: doctorScope(user) },
-    { $addFields: normalizationFields() },
-    { $match: { reportDate: { $gte: range.start, $lte: range.end } } },
-    {
-      $group: {
-        _id: null,
-        totalAppointments: { $sum: 1 },
-        completed: { $sum: { $cond: [{ $eq: ["$statusBucket", "completed"] }, 1, 0] } },
-        cancelled: { $sum: { $cond: [{ $eq: ["$statusBucket", "cancelled"] }, 1, 0] } },
-        noShow: { $sum: { $cond: [{ $eq: ["$statusBucket", "noShow"] }, 1, 0] } },
-        totalEarnings: { $sum: { $cond: [{ $eq: ["$statusBucket", "completed"] }, "$doctorEarningAmount", 0] } },
-        grossEarnings: { $sum: { $cond: [{ $eq: ["$statusBucket", "completed"] }, "$grossAmount", 0] } },
-        doctorEarnings: { $sum: { $cond: [{ $eq: ["$statusBucket", "completed"] }, "$doctorEarningAmount", 0] } },
-        platformEarnings: { $sum: { $cond: [{ $eq: ["$statusBucket", "completed"] }, "$platformEarningAmount", 0] } },
-        durationSum: { $sum: { $cond: [{ $and: [{ $eq: ["$statusBucket", "completed"] }, { $gt: ["$durationSeconds", 0] }] }, "$durationSeconds", 0] } },
-        durationCount: { $sum: { $cond: [{ $and: [{ $eq: ["$statusBucket", "completed"] }, { $gt: ["$durationSeconds", 0] }] }, 1, 0] } },
-      },
-    },
-  ]).toArray();
-  const row = rows[0];
-  const durationCount = Number(row?.durationCount || 0);
+  const doctorIds = await resolveDoctorIdsForReports(user);
+  const db = getPg();
+
+  const [row] = await db
+    .select({
+      totalAppointments: sql<number>`count(*)::int`,
+      completed: sql<number>`count(*) filter (where ${appointments.status} = 'completed')::int`,
+      cancelled: sql<number>`count(*) filter (where ${appointments.status} in ('cancelled', 'expired'))::int`,
+      noShow: sql<number>`count(*) filter (where ${appointments.status} = 'no_show')::int`,
+      grossEarnings: sql<number>`coalesce(sum(case when ${appointments.status} = 'completed' then coalesce(${payments.amount}, 0) else 0 end), 0)::double precision`,
+      doctorEarnings: sql<number>`coalesce(sum(case when ${appointments.status} = 'completed' then coalesce(${payments.doctorAmount}, coalesce(${payments.amount}, 0) * 0.8) else 0 end), 0)::double precision`,
+      platformEarnings: sql<number>`coalesce(sum(case when ${appointments.status} = 'completed' then coalesce(${payments.platformAmount}, coalesce(${payments.amount}, 0) * 0.2) else 0 end), 0)::double precision`,
+      avgDuration: sql<number>`coalesce(avg(case when ${appointments.status} = 'completed' and ${appointments.videoDurationSeconds} > 0 then ${appointments.videoDurationSeconds} end), 0)::double precision`,
+    })
+    .from(appointments)
+    .leftJoin(payments, eq(payments.appointmentId, appointments.id))
+    .where(
+      and(
+        inArray(appointments.doctorId, doctorIds),
+        gte(appointments.appointmentDate, range.start),
+        lte(appointments.appointmentDate, range.end),
+      ),
+    );
+
+  const doctorEarnings = round2(Number(row?.doctorEarnings || 0));
   return {
     totalAppointments: Number(row?.totalAppointments || 0),
     completed: Number(row?.completed || 0),
     cancelled: Number(row?.cancelled || 0),
     noShow: Number(row?.noShow || 0),
-    totalEarnings: Math.round(Number(row?.totalEarnings || 0) * 100) / 100,
-    grossEarnings: Math.round(Number(row?.grossEarnings || 0) * 100) / 100,
-    doctorEarnings: Math.round(Number(row?.doctorEarnings || 0) * 100) / 100,
-    platformEarnings: Math.round(Number(row?.platformEarnings || 0) * 100) / 100,
+    totalEarnings: doctorEarnings,
+    grossEarnings: round2(Number(row?.grossEarnings || 0)),
+    doctorEarnings,
+    platformEarnings: round2(Number(row?.platformEarnings || 0)),
     doctorShareRate: 0.8,
     platformShareRate: 0.2,
-    avgConsultationDuration:
-      durationCount > 0
-        ? Math.round((Number(row?.durationSum || 0) / durationCount) * 100) / 100
-        : 0,
+    avgConsultationDuration: round2(Number(row?.avgDuration || 0)),
   };
 }
 
@@ -238,30 +124,55 @@ export async function getDoctorReportsTrends(
   rawRange: unknown,
 ) {
   const range = resolveRange(rawRange);
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const rows = await appointments.aggregate([
-    { $match: doctorScope(user) },
-    { $addFields: normalizationFields() },
-    { $match: { reportDate: { $gte: range.start, $lte: range.end } } },
-    { $addFields: { date: { $dateToString: { format: "%Y-%m-%d", date: "$reportDate" } } } },
-    { $group: { _id: { date: "$date", status: "$statusBucket" }, count: { $sum: 1 } } },
-    { $sort: { "_id.date": 1 } },
-  ]).toArray();
-  const map = new Map<string, { completed: number; cancelled: number; noShow: number }>();
+  const doctorIds = await resolveDoctorIdsForReports(user);
+  const db = getPg();
+
+  const rows = await db
+    .select({
+      date: sql<string>`to_char(${appointments.appointmentDate} AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+      status: appointments.status,
+      count: sql<number>`count(*)::int`,
+    })
+    .from(appointments)
+    .where(
+      and(
+        inArray(appointments.doctorId, doctorIds),
+        gte(appointments.appointmentDate, range.start),
+        lte(appointments.appointmentDate, range.end),
+      ),
+    )
+    .groupBy(
+      sql`to_char(${appointments.appointmentDate} AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+      appointments.status,
+    );
+
+  const map = new Map<
+    string,
+    { completed: number; cancelled: number; noShow: number }
+  >();
   for (const row of rows) {
-    const date = String(row._id?.date || "");
-    if (!date) continue;
-    const item = map.get(date) || { completed: 0, cancelled: 0, noShow: 0 };
-    if (row._id.status === "completed") item.completed += Number(row.count);
-    if (row._id.status === "cancelled") item.cancelled += Number(row.count);
-    if (row._id.status === "noShow") item.noShow += Number(row.count);
-    map.set(date, item);
+    const item = map.get(row.date) || { completed: 0, cancelled: 0, noShow: 0 };
+    if (row.status === "completed") item.completed += Number(row.count);
+    if (row.status === "cancelled" || row.status === "expired") {
+      item.cancelled += Number(row.count);
+    }
+    if (row.status === "no_show") item.noShow += Number(row.count);
+    map.set(row.date, item);
   }
-  const items: Document[] = [];
+
+  const items: Array<{
+    date: string;
+    completed: number;
+    cancelled: number;
+    noShow: number;
+  }> = [];
   const cursor = new Date(range.start);
   while (cursor <= range.end) {
     const date = `${cursor.getUTCFullYear()}-${String(cursor.getUTCMonth() + 1).padStart(2, "0")}-${String(cursor.getUTCDate()).padStart(2, "0")}`;
-    items.push({ date, ...(map.get(date) || { completed: 0, cancelled: 0, noShow: 0 }) });
+    items.push({
+      date,
+      ...(map.get(date) || { completed: 0, cancelled: 0, noShow: 0 }),
+    });
     cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
   return { range: range.key, items };
@@ -272,40 +183,51 @@ export async function getDoctorReportsEarnings(
   rawRange: unknown,
 ) {
   const range = resolveRange(rawRange);
-  const rangeDays = Math.max(1, Math.ceil((range.end.getTime() - range.start.getTime()) / 86400000)) + 1;
+  const doctorIds = await resolveDoctorIdsForReports(user);
+  const db = getPg();
+  const rangeDays =
+    Math.max(1, Math.ceil((range.end.getTime() - range.start.getTime()) / 86400000)) +
+    1;
   const groupBy = rangeDays > 30 ? "week" : "day";
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const pipeline: Document[] = [
-    { $match: doctorScope(user) },
-    { $addFields: normalizationFields() },
-    { $match: { completionDate: { $gte: range.start, $lte: range.end }, statusBucket: "completed" } },
-  ];
-  if (groupBy === "day") {
-    pipeline.push(
-      { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$completionDate" } }, grossEarnings: { $sum: "$grossAmount" }, doctorEarnings: { $sum: "$doctorEarningAmount" }, platformEarnings: { $sum: "$platformEarningAmount" } } },
-      { $sort: { _id: 1 } },
-    );
-  } else {
-    pipeline.push(
-      { $group: { _id: { year: { $isoWeekYear: "$completionDate" }, week: { $isoWeek: "$completionDate" } }, grossEarnings: { $sum: "$grossAmount" }, doctorEarnings: { $sum: "$doctorEarningAmount" }, platformEarnings: { $sum: "$platformEarningAmount" } } },
-      { $sort: { "_id.year": 1, "_id.week": 1 } },
-    );
-  }
-  const rows = await appointments.aggregate(pipeline).toArray();
+
+  const labelExpr =
+    groupBy === "day"
+      ? sql<string>`to_char(coalesce(${payments.completedAt}, ${appointments.updatedAt}, ${appointments.appointmentDate}) AT TIME ZONE 'UTC', 'YYYY-MM-DD')`
+      : sql<string>`to_char(coalesce(${payments.completedAt}, ${appointments.updatedAt}, ${appointments.appointmentDate}) AT TIME ZONE 'UTC', 'IYYY-"W"IW')`;
+
+  const completionDateExpr = sql`coalesce(${payments.completedAt}, ${appointments.updatedAt}, ${appointments.appointmentDate})`;
+
+  const rows = await db
+    .select({
+      label: labelExpr,
+      grossEarnings: sql<number>`coalesce(sum(coalesce(${payments.amount}, 0)), 0)::double precision`,
+      doctorEarnings: sql<number>`coalesce(sum(coalesce(${payments.doctorAmount}, coalesce(${payments.amount}, 0) * 0.8)), 0)::double precision`,
+      platformEarnings: sql<number>`coalesce(sum(coalesce(${payments.platformAmount}, coalesce(${payments.amount}, 0) * 0.2)), 0)::double precision`,
+    })
+    .from(appointments)
+    .leftJoin(payments, eq(payments.appointmentId, appointments.id))
+    .where(
+      and(
+        inArray(appointments.doctorId, doctorIds),
+        eq(appointments.status, "completed"),
+        gte(completionDateExpr, range.start),
+        lte(completionDateExpr, range.end),
+      ),
+    )
+    .groupBy(labelExpr)
+    .orderBy(labelExpr);
+
   const items = rows.map((row) => {
-    const label =
-      groupBy === "day"
-        ? String(row._id)
-        : `${row._id.year}-W${String(row._id.week).padStart(2, "0")}`;
-    const doctorEarnings = Math.round(Number(row.doctorEarnings || 0) * 100) / 100;
+    const doctorEarnings = round2(Number(row.doctorEarnings || 0));
     return {
-      label,
-      grossEarnings: Math.round(Number(row.grossEarnings || 0) * 100) / 100,
+      label: row.label,
+      grossEarnings: round2(Number(row.grossEarnings || 0)),
       doctorEarnings,
-      platformEarnings: Math.round(Number(row.platformEarnings || 0) * 100) / 100,
+      platformEarnings: round2(Number(row.platformEarnings || 0)),
       earnings: doctorEarnings,
     };
   });
+
   return { range: range.key, groupBy, items };
 }
 
@@ -314,28 +236,39 @@ export async function getDoctorReportsStatusDistribution(
   rawRange: unknown,
 ) {
   const range = resolveRange(rawRange);
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const rows = await appointments.aggregate([
-    { $match: doctorScope(user) },
-    { $addFields: normalizationFields() },
-    { $match: { reportDate: { $gte: range.start, $lte: range.end }, statusBucket: { $in: ["completed", "cancelled", "noShow"] } } },
-    { $group: { _id: "$statusBucket", count: { $sum: 1 } } },
-  ]).toArray();
-  const data = { completed: 0, cancelled: 0, noShow: 0 };
-  for (const row of rows) {
-    if (row._id === "completed") data.completed = Number(row.count);
-    if (row._id === "cancelled") data.cancelled = Number(row.count);
-    if (row._id === "noShow") data.noShow = Number(row.count);
-  }
+  const doctorIds = await resolveDoctorIdsForReports(user);
+  const db = getPg();
+
+  const [row] = await db
+    .select({
+      completed: sql<number>`count(*) filter (where ${appointments.status} = 'completed')::int`,
+      cancelled: sql<number>`count(*) filter (where ${appointments.status} in ('cancelled', 'expired'))::int`,
+      noShow: sql<number>`count(*) filter (where ${appointments.status} = 'no_show')::int`,
+    })
+    .from(appointments)
+    .where(
+      and(
+        inArray(appointments.doctorId, doctorIds),
+        gte(appointments.appointmentDate, range.start),
+        lte(appointments.appointmentDate, range.end),
+      ),
+    );
+
+  const data = {
+    completed: Number(row?.completed || 0),
+    cancelled: Number(row?.cancelled || 0),
+    noShow: Number(row?.noShow || 0),
+  };
   const total = data.completed + data.cancelled + data.noShow;
+
   return {
     range: range.key,
     ...data,
     total,
     percentages: {
-      completed: total ? Math.round(data.completed / total * 10000) / 100 : 0,
-      cancelled: total ? Math.round(data.cancelled / total * 10000) / 100 : 0,
-      noShow: total ? Math.round(data.noShow / total * 10000) / 100 : 0,
+      completed: total ? round2((data.completed / total) * 100) : 0,
+      cancelled: total ? round2((data.cancelled / total) * 100) : 0,
+      noShow: total ? round2((data.noShow / total) * 100) : 0,
     },
   };
 }
@@ -345,22 +278,33 @@ export async function getDoctorReportsDuration(
   rawRange: unknown,
 ) {
   const range = resolveRange(rawRange);
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const rows = await appointments.aggregate([
-    { $match: doctorScope(user) },
-    { $addFields: normalizationFields() },
-    { $match: { reportDate: { $gte: range.start, $lte: range.end }, statusBucket: "completed", durationSeconds: { $gt: 0 } } },
-    { $bucket: { groupBy: "$durationSeconds", boundaries: [0, 600, 1200, 1800, 31536000], default: "overflow", output: { count: { $sum: 1 } } } },
-  ]).toArray();
-  const counts: Record<number, number> = {};
-  for (const row of rows) counts[Number(row._id)] = Number(row.count);
+  const doctorIds = await resolveDoctorIdsForReports(user);
+  const db = getPg();
+
+  const [row] = await db
+    .select({
+      b0: sql<number>`count(*) filter (where ${appointments.videoDurationSeconds} > 0 and ${appointments.videoDurationSeconds} < 600)::int`,
+      b600: sql<number>`count(*) filter (where ${appointments.videoDurationSeconds} >= 600 and ${appointments.videoDurationSeconds} < 1200)::int`,
+      b1200: sql<number>`count(*) filter (where ${appointments.videoDurationSeconds} >= 1200 and ${appointments.videoDurationSeconds} < 1800)::int`,
+      b1800: sql<number>`count(*) filter (where ${appointments.videoDurationSeconds} >= 1800)::int`,
+    })
+    .from(appointments)
+    .where(
+      and(
+        inArray(appointments.doctorId, doctorIds),
+        eq(appointments.status, "completed"),
+        gte(appointments.appointmentDate, range.start),
+        lte(appointments.appointmentDate, range.end),
+      ),
+    );
+
   return {
     range: range.key,
     items: [
-      { bucket: "0-10 min", count: counts[0] || 0 },
-      { bucket: "10-20 min", count: counts[600] || 0 },
-      { bucket: "20-30 min", count: counts[1200] || 0 },
-      { bucket: "30+ min", count: counts[1800] || 0 },
+      { bucket: "0-10 min", count: Number(row?.b0 || 0) },
+      { bucket: "10-20 min", count: Number(row?.b600 || 0) },
+      { bucket: "20-30 min", count: Number(row?.b1200 || 0) },
+      { bucket: "30+ min", count: Number(row?.b1800 || 0) },
     ],
   };
 }
@@ -370,43 +314,35 @@ export async function getDoctorReportsTopPatients(
   rawRange: unknown,
 ) {
   const range = resolveRange(rawRange);
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const rows = await appointments.aggregate([
-    { $match: doctorScope(user) },
-    { $addFields: normalizationFields() },
-    { $match: { reportDate: { $gte: range.start, $lte: range.end } } },
-    { $project: { patientKey: { $toString: "$patient" } } },
-    { $group: { _id: "$patientKey", visits: { $sum: 1 } } },
-    { $sort: { visits: -1 } },
-    { $limit: 5 },
-    {
-      $lookup: {
-        from: collections.USERS,
-        let: { patientId: "$_id" },
-        pipeline: [
-          { $match: { $expr: { $eq: [{ $toString: "$_id" }, "$$patientId"] } } },
-          { $project: { _id: 0, fullName: 1, email: 1 } },
-        ],
-        as: "patientInfo",
-      },
-    },
-    { $unwind: { path: "$patientInfo", preserveNullAndEmptyArrays: true } },
-    {
-      $project: {
-        _id: 0,
-        patientId: "$_id",
-        fullName: { $ifNull: ["$patientInfo.fullName", "Unknown Patient"] },
-        email: { $ifNull: ["$patientInfo.email", ""] },
-        visits: 1,
-      },
-    },
-  ]).toArray();
+  const doctorIds = await resolveDoctorIdsForReports(user);
+  const db = getPg();
+
+  const rows = await db
+    .select({
+      patientId: users.id,
+      fullName: users.fullName,
+      email: users.email,
+      visits: sql<number>`count(*)::int`,
+    })
+    .from(appointments)
+    .innerJoin(users, eq(users.id, appointments.patientId))
+    .where(
+      and(
+        inArray(appointments.doctorId, doctorIds),
+        gte(appointments.appointmentDate, range.start),
+        lte(appointments.appointmentDate, range.end),
+      ),
+    )
+    .groupBy(users.id, users.fullName, users.email)
+    .orderBy(desc(sql`count(*)`))
+    .limit(5);
+
   return {
     range: range.key,
     items: rows.map((row) => ({
-      patientId: String(row.patientId || ""),
-      fullName: String(row.fullName || "Unknown Patient"),
-      email: String(row.email || ""),
+      patientId: row.patientId,
+      fullName: row.fullName || "Unknown Patient",
+      email: row.email || "",
       visits: Number(row.visits || 0),
     })),
   };

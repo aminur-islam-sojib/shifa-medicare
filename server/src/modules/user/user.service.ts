@@ -1,30 +1,39 @@
-import { ObjectId } from "mongodb";
-import { collections, dbConnect } from "../../db/mongo.js";
+import { and, eq } from "drizzle-orm";
+import { isMongoObjectId, isUuid } from "../../db/id.js";
+import { getPg } from "../../db/postgres.js";
+import { users } from "../../db/schema/index.js";
 import { HttpError } from "../../middleware/error-handler.js";
 import type {
   PatientProfilePatchInput,
   PatientProfileResponse,
 } from "./user.validation.js";
 
-function normalizeAddress(address: Record<string, unknown> | undefined | null) {
-  return {
-    street: (address?.street as string | null) ?? null,
-    city: (address?.city as string | null) ?? null,
-    country: (address?.country as string | null) ?? null,
-    zipCode: (address?.zipCode as string | null) ?? null,
-  };
+type UserRow = typeof users.$inferSelect;
+
+function normalizeGender(
+  value: string | null | undefined,
+): "male" | "female" | "other" | null {
+  if (value === "male" || value === "female" || value === "other") {
+    return value;
+  }
+  return null;
 }
 
-function toPatientProfile(user: Record<string, any>): PatientProfileResponse {
+function toPatientProfile(user: UserRow): PatientProfileResponse {
   return {
-    fullName: user?.fullName ?? null,
-    email: user?.email ?? "",
-    phone: user?.phone ?? null,
-    gender: user?.gender ?? null,
-    age: user?.age ?? null,
-    address: normalizeAddress(user?.address),
-    profileImage: user?.profileImage ?? null,
-    profileCompleted: Boolean(user?.profileCompleted),
+    fullName: user.fullName ?? null,
+    email: user.email,
+    phone: user.phone ?? null,
+    gender: normalizeGender(user.gender),
+    age: user.age ?? null,
+    address: {
+      street: user.addressStreet ?? null,
+      city: user.addressCity ?? null,
+      country: user.addressCountry ?? null,
+      zipCode: user.addressZipCode ?? null,
+    },
+    profileImage: user.profileImage ?? null,
+    profileCompleted: Boolean(user.profileCompleted),
   };
 }
 
@@ -39,13 +48,31 @@ function canMarkProfileComplete(profile: PatientProfileResponse) {
   );
 }
 
-async function getPatientOrThrow(userId: string) {
-  if (!ObjectId.isValid(userId)) {
+function parseNullableAge(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 150) return null;
+  return Math.floor(parsed);
+}
+
+function parseNullableString(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  const str = String(value).trim();
+  return str.length > 0 ? str : null;
+}
+
+async function getPatientOrThrow(userId: string): Promise<UserRow> {
+  const normalizedId = userId?.trim();
+  if (!normalizedId || (!isUuid(normalizedId) && !isMongoObjectId(normalizedId))) {
     throw new HttpError(400, "Invalid user id in session");
   }
 
-  const usersCollection = await dbConnect(collections.USERS);
-  const user = await usersCollection.findOne({ _id: new ObjectId(userId) });
+  const db = getPg();
+  const idFilter = isUuid(normalizedId)
+    ? eq(users.id, normalizedId)
+    : eq(users.mongoId, normalizedId);
+
+  const [user] = await db.select().from(users).where(idFilter).limit(1);
 
   if (!user) {
     throw new HttpError(404, "User not found");
@@ -68,62 +95,92 @@ export async function updatePatientProfile(
   data: PatientProfilePatchInput,
 ) {
   const existingUser = await getPatientOrThrow(userId);
+  const now = new Date();
 
-  const updatePayload: Record<string, unknown> = {
-    updatedAt: new Date(),
+  const nextValues: Partial<typeof users.$inferInsert> = {
+    updatedAt: now,
   };
 
-  for (const key of [
-    "fullName",
-    "phone",
-    "gender",
-    "age",
-    "profileImage",
-  ] as const) {
-    if (Object.prototype.hasOwnProperty.call(data, key)) {
-      updatePayload[key] = data[key] ?? null;
-    }
+  if (Object.prototype.hasOwnProperty.call(data, "fullName")) {
+    nextValues.fullName = data.fullName ?? null;
+  }
+  if (Object.prototype.hasOwnProperty.call(data, "phone")) {
+    nextValues.phone = data.phone ?? null;
+  }
+  if (Object.prototype.hasOwnProperty.call(data, "gender")) {
+    nextValues.gender = data.gender ?? null;
+  }
+  if (Object.prototype.hasOwnProperty.call(data, "age")) {
+    nextValues.age = data.age ?? null;
+  }
+  if (Object.prototype.hasOwnProperty.call(data, "profileImage")) {
+    nextValues.profileImage = data.profileImage ?? null;
   }
 
   if (data.address) {
-    const currentAddress = normalizeAddress(existingUser.address);
-    updatePayload.address = {
-      street: Object.prototype.hasOwnProperty.call(data.address, "street")
-        ? (data.address.street ?? null)
-        : currentAddress.street,
-      city: Object.prototype.hasOwnProperty.call(data.address, "city")
-        ? (data.address.city ?? null)
-        : currentAddress.city,
-      country: Object.prototype.hasOwnProperty.call(data.address, "country")
-        ? (data.address.country ?? null)
-        : currentAddress.country,
-      zipCode: Object.prototype.hasOwnProperty.call(data.address, "zipCode")
-        ? (data.address.zipCode ?? null)
-        : currentAddress.zipCode,
-    };
+    if (Object.prototype.hasOwnProperty.call(data.address, "street")) {
+      nextValues.addressStreet = data.address.street ?? null;
+    }
+    if (Object.prototype.hasOwnProperty.call(data.address, "city")) {
+      nextValues.addressCity = data.address.city ?? null;
+    }
+    if (Object.prototype.hasOwnProperty.call(data.address, "country")) {
+      nextValues.addressCountry = data.address.country ?? null;
+    }
+    if (Object.prototype.hasOwnProperty.call(data.address, "zipCode")) {
+      nextValues.addressZipCode = data.address.zipCode ?? null;
+    }
   }
 
-  const mergedProfile = toPatientProfile({
+  const mergedRow: UserRow = {
     ...existingUser,
-    ...updatePayload,
-    address:
-      (updatePayload.address as Record<string, unknown>) ??
-      existingUser.address,
-  });
+    ...nextValues,
+    fullName:
+      nextValues.fullName !== undefined
+        ? nextValues.fullName
+        : existingUser.fullName,
+    phone:
+      nextValues.phone !== undefined ? nextValues.phone : existingUser.phone,
+    gender:
+      nextValues.gender !== undefined ? nextValues.gender : existingUser.gender,
+    age: nextValues.age !== undefined ? nextValues.age : existingUser.age,
+    profileImage:
+      nextValues.profileImage !== undefined
+        ? nextValues.profileImage
+        : existingUser.profileImage,
+    addressStreet:
+      nextValues.addressStreet !== undefined
+        ? nextValues.addressStreet
+        : existingUser.addressStreet,
+    addressCity:
+      nextValues.addressCity !== undefined
+        ? nextValues.addressCity
+        : existingUser.addressCity,
+    addressCountry:
+      nextValues.addressCountry !== undefined
+        ? nextValues.addressCountry
+        : existingUser.addressCountry,
+    addressZipCode:
+      nextValues.addressZipCode !== undefined
+        ? nextValues.addressZipCode
+        : existingUser.addressZipCode,
+  };
 
-  updatePayload.profileCompleted = canMarkProfileComplete(mergedProfile);
-
-  const usersCollection = await dbConnect(collections.USERS);
-  const filter: Record<string, unknown> = { _id: new ObjectId(userId) };
-  if (existingUser.updatedAt) {
-    filter.updatedAt = existingUser.updatedAt;
-  }
-
-  const updatedUser = await usersCollection.findOneAndUpdate(
-    filter,
-    { $set: updatePayload },
-    { returnDocument: "after" },
+  nextValues.profileCompleted = canMarkProfileComplete(
+    toPatientProfile(mergedRow),
   );
+
+  const db = getPg();
+  const [updatedUser] = await db
+    .update(users)
+    .set(nextValues)
+    .where(
+      and(
+        eq(users.id, existingUser.id),
+        eq(users.updatedAt, existingUser.updatedAt),
+      ),
+    )
+    .returning();
 
   if (!updatedUser) {
     throw new HttpError(
@@ -136,17 +193,62 @@ export async function updatePatientProfile(
 }
 
 export async function getLoggedInUserProfile(email: string) {
-  const usersCollection = await dbConnect(collections.USERS);
-  const user = await usersCollection.findOne(
-    { email },
-    { projection: { password: 0 } },
-  );
+  const normalizedEmail = email.trim().toLowerCase();
+  const db = getPg();
+
+  const [user] = await db
+    .select({
+      id: users.id,
+      fullName: users.fullName,
+      email: users.email,
+      role: users.role,
+      provider: users.provider,
+      status: users.status,
+      isVerified: users.isVerified,
+      profileCompleted: users.profileCompleted,
+      phone: users.phone,
+      gender: users.gender,
+      age: users.age,
+      addressStreet: users.addressStreet,
+      addressCity: users.addressCity,
+      addressCountry: users.addressCountry,
+      addressZipCode: users.addressZipCode,
+      profileImage: users.profileImage,
+      mfaEnabled: users.mfaEnabled,
+      preferences: users.preferences,
+      createdAt: users.createdAt,
+      updatedAt: users.updatedAt,
+    })
+    .from(users)
+    .where(eq(users.email, normalizedEmail))
+    .limit(1);
 
   if (!user) return null;
 
   return {
-    ...user,
-    _id: user._id?.toString?.() ?? null,
+    _id: user.id,
+    id: user.id,
+    fullName: user.fullName,
+    email: user.email,
+    role: user.role,
+    provider: user.provider,
+    status: user.status,
+    isVerified: user.isVerified,
+    profileCompleted: user.profileCompleted,
+    phone: user.phone,
+    gender: user.gender,
+    age: user.age,
+    address: {
+      street: user.addressStreet ?? null,
+      city: user.addressCity ?? null,
+      country: user.addressCountry ?? null,
+      zipCode: user.addressZipCode ?? null,
+    },
+    profileImage: user.profileImage,
+    mfaEnabled: user.mfaEnabled,
+    preferences: user.preferences,
+    createdAt: user.createdAt.toISOString(),
+    updatedAt: user.updatedAt.toISOString(),
   };
 }
 
@@ -154,21 +256,42 @@ export async function updateLoggedInUserProfile(
   email: string,
   body: Record<string, unknown>,
 ) {
-  const usersCollection = await dbConnect(collections.USERS);
-  const updateDoc = {
-    fullName: body.fullName ?? "",
-    phone: body.phone ?? "",
-    gender: body.gender ?? "",
-    age: body.age ?? "",
-    address: {
-      street: body.street ?? "",
-      city: body.city ?? "",
-      country: body.country ?? "",
-      zipCode: body.zipCode ?? "",
-    },
+  const normalizedEmail = email.trim().toLowerCase();
+  const db = getPg();
+
+  const updateValues: Partial<typeof users.$inferInsert> = {
     updatedAt: new Date(),
   };
 
-  await usersCollection.updateOne({ email }, { $set: updateDoc });
+  if (Object.prototype.hasOwnProperty.call(body, "fullName")) {
+    updateValues.fullName = parseNullableString(body.fullName);
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "phone")) {
+    updateValues.phone = parseNullableString(body.phone);
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "gender")) {
+    updateValues.gender = parseNullableString(body.gender);
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "age")) {
+    updateValues.age = parseNullableAge(body.age);
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "street")) {
+    updateValues.addressStreet = parseNullableString(body.street);
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "city")) {
+    updateValues.addressCity = parseNullableString(body.city);
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "country")) {
+    updateValues.addressCountry = parseNullableString(body.country);
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "zipCode")) {
+    updateValues.addressZipCode = parseNullableString(body.zipCode);
+  }
+
+  await db
+    .update(users)
+    .set(updateValues)
+    .where(eq(users.email, normalizedEmail));
+
   return { success: true };
 }

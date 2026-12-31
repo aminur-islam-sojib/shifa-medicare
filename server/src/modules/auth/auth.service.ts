@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
+import { and, desc, eq, gt, sql } from "drizzle-orm";
 import { z } from "zod";
-import { collections, dbConnect } from "../../db/mongo.js";
+import { getPg } from "../../db/postgres.js";
+import { doctors, emailVerifications, users } from "../../db/schema/index.js";
 import {
   sendEmail as defaultSendEmail,
   type SendEmailOptions,
@@ -15,7 +17,7 @@ const MAX_ATTEMPTS = 5;
 const LOCK_TIME = 15 * 60 * 1000;
 
 const registerSchema = z.object({
-  fullName: z.string().min(2),
+  fullName: z.string().trim().min(2),
   email: z.string().trim().email(),
   password: z.string().min(6),
   role: z.enum(["patient", "doctor"]).default("patient"),
@@ -45,6 +47,39 @@ const verifySchema = z.object({
 
 export type SendEmailFn = (opts: SendEmailOptions) => Promise<unknown>;
 
+type UserRow = typeof users.$inferSelect;
+
+async function findDoctorIdForUser(user: UserRow): Promise<string | null> {
+  if (user.role !== "doctor") return null;
+  const db = getPg();
+  const [doctor] = await db
+    .select({ id: doctors.id })
+    .from(doctors)
+    .where(eq(doctors.userId, user.id))
+    .limit(1);
+  return doctor?.id ?? null;
+}
+
+async function serializeSafeAuthUser(user: UserRow) {
+  const doctorId = await findDoctorIdForUser(user);
+  return {
+    id: user.id,
+    email: user.email,
+    fullName: user.fullName || null,
+    role: user.role || "patient",
+    profileCompleted: Boolean(user.profileCompleted),
+    doctorId,
+    profileImage: user.profileImage || null,
+    provider: user.provider || "credentials",
+  };
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const e = error as { code?: string; cause?: { code?: string } };
+  return e.code === "23505" || e.cause?.code === "23505";
+}
+
 export async function loginWithCredentials(body: unknown) {
   let email: string;
   let password: string;
@@ -57,10 +92,14 @@ export async function loginWithCredentials(body: unknown) {
     return { status: 400, body: { message: "Invalid credentials" } };
   }
 
-  const usersCollection = await dbConnect(collections.USERS);
-  const user = await usersCollection.findOne({ email });
+  const db = getPg();
+  const [user] = await db
+    .select()
+    .from(users)
+    .where(eq(users.email, email))
+    .limit(1);
 
-  if (!user) {
+  if (!user || !user.passwordHash) {
     return { status: 401, body: { message: "Invalid credentials" } };
   }
 
@@ -71,24 +110,29 @@ export async function loginWithCredentials(body: unknown) {
     };
   }
 
-  const isMatch = await bcrypt.compare(password, user.password);
+  const isMatch = await bcrypt.compare(password, user.passwordHash);
 
   if (!isMatch) {
     const attempts = (user.loginAttempts || 0) + 1;
-    const updateData: Record<string, unknown> = { loginAttempts: attempts };
+    const lockUntil =
+      attempts >= MAX_ATTEMPTS ? new Date(Date.now() + LOCK_TIME) : null;
 
-    if (attempts >= MAX_ATTEMPTS) {
-      updateData.lockUntil = new Date(Date.now() + LOCK_TIME);
-    }
+    await db
+      .update(users)
+      .set({
+        loginAttempts: attempts,
+        lockUntil,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, user.id));
 
-    await usersCollection.updateOne({ _id: user._id }, { $set: updateData });
     return { status: 401, body: { message: "Invalid credentials" } };
   }
 
-  await usersCollection.updateOne(
-    { _id: user._id },
-    { $set: { loginAttempts: 0, lockUntil: null } },
-  );
+  await db
+    .update(users)
+    .set({ loginAttempts: 0, lockUntil: null, updatedAt: new Date() })
+    .where(eq(users.id, user.id));
 
   return { status: 200, body: { message: "Login successful" } };
 }
@@ -101,8 +145,12 @@ export async function registerUser(
     const parsed = registerSchema.parse(body);
     const email = parsed.email.toLowerCase();
 
-    const usersCollection = await dbConnect(collections.USERS);
-    const existingUser = await usersCollection.findOne({ email });
+    const db = getPg();
+    const [existingUser] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.email, email))
+      .limit(1);
 
     if (existingUser) {
       return {
@@ -112,45 +160,39 @@ export async function registerUser(
     }
 
     const hashedPassword = await bcrypt.hash(parsed.password, 12);
-    const verificationCollection = await dbConnect(
-      collections.EMAIL_VERIFICATIONS,
-    );
-    const now = new Date();
-
-    const userResult = await usersCollection.insertOne({
-      fullName: parsed.fullName,
-      email,
-      password: hashedPassword,
-      isVerified: false,
-      role: parsed.role,
-      provider: "credentials",
-      phone: null,
-      gender: null,
-      age: null,
-      address: {
-        street: null,
-        city: null,
-        country: null,
-        zipCode: null,
-      },
-      profileImage: null,
-      status: "active",
-      profileCompleted: false,
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    const userId = userResult.insertedId;
-    const otp = crypto.randomInt(100000, 999999).toString();
+    const otp = crypto.randomInt(100000, 1_000_000).toString();
     const otpHash = await bcrypt.hash(otp, 10);
+    const now = new Date();
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
 
-    await verificationCollection.deleteMany({ userId });
-    await verificationCollection.insertOne({
-      userId,
-      otpHash,
-      expiresAt: new Date(Date.now() + 5 * 60 * 1000),
-      attempts: 0,
-      createdAt: now,
+    await db.transaction(async (tx) => {
+      const [created] = await tx
+        .insert(users)
+        .values({
+          fullName: parsed.fullName,
+          email,
+          passwordHash: hashedPassword,
+          isVerified: false,
+          role: parsed.role,
+          provider: "credentials",
+          status: "active",
+          profileCompleted: false,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning({ id: users.id });
+
+      await tx
+        .delete(emailVerifications)
+        .where(eq(emailVerifications.userId, created.id));
+
+      await tx.insert(emailVerifications).values({
+        userId: created.id,
+        otpHash,
+        expiresAt,
+        attempts: 0,
+        createdAt: now,
+      });
     });
 
     await sendEmailFn({
@@ -171,6 +213,13 @@ export async function registerUser(
       return { status: 400, body: { message: "Invalid input data" } };
     }
 
+    if (isUniqueViolation(error)) {
+      return {
+        status: 400,
+        body: { message: "User already exists with this email" },
+      };
+    }
+
     console.error("Register Error:", error);
     return { status: 500, body: { message: "Something went wrong" } };
   }
@@ -183,8 +232,13 @@ export async function forgotPassword(
   try {
     const { email: rawEmail } = forgotPasswordSchema.parse(body);
     const email = rawEmail.toLowerCase();
-    const usersCollection = await dbConnect(collections.USERS);
-    const user = await usersCollection.findOne({ email });
+    const db = getPg();
+
+    const [user] = await db
+      .select({ id: users.id, email: users.email })
+      .from(users)
+      .where(eq(users.email, email))
+      .limit(1);
 
     if (!user) {
       return {
@@ -200,20 +254,18 @@ export async function forgotPassword(
       .digest("hex");
     const expiry = new Date(Date.now() + 15 * 60 * 1000);
 
-    await usersCollection.updateOne(
-      { email },
-      {
-        $set: {
-          resetPasswordToken: hashedToken,
-          resetPasswordExpires: expiry,
-        },
-      },
-    );
+    await db
+      .update(users)
+      .set({
+        resetPasswordTokenHash: hashedToken,
+        resetPasswordExpiresAt: expiry,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, user.id));
 
-    const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000").replace(
-      /\/+$/,
-      "",
-    );
+    const appUrl = (
+      process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"
+    ).replace(/\/+$/, "");
     const resetUrl = `${appUrl}/reset-password?token=${resetToken}`;
 
     await sendEmailFn({
@@ -227,6 +279,10 @@ export async function forgotPassword(
       body: { message: "If email exists, reset link sent." },
     };
   } catch (error) {
+    if (error instanceof z.ZodError) {
+      return { status: 400, body: { message: "Valid email is required." } };
+    }
+
     console.error("Forget password error:", error);
     return { status: 500, body: { message: "Something went wrong." } };
   }
@@ -235,13 +291,19 @@ export async function forgotPassword(
 export async function resetPassword(body: unknown) {
   try {
     const { token, newPassword } = resetPasswordSchema.parse(body);
-    const usersCollection = await dbConnect(collections.USERS);
+    const db = getPg();
     const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
 
-    const user = await usersCollection.findOne({
-      resetPasswordToken: hashedToken,
-      resetPasswordExpires: { $gt: new Date() },
-    });
+    const [user] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(
+        and(
+          eq(users.resetPasswordTokenHash, hashedToken),
+          gt(users.resetPasswordExpiresAt, new Date()),
+        ),
+      )
+      .limit(1);
 
     if (!user) {
       return {
@@ -251,13 +313,17 @@ export async function resetPassword(body: unknown) {
     }
 
     const hashedPassword = await bcrypt.hash(newPassword, 12);
-    await usersCollection.updateOne(
-      { _id: user._id },
-      {
-        $set: { password: hashedPassword },
-        $unset: { resetPasswordToken: "", resetPasswordExpires: "" },
-      },
-    );
+    await db
+      .update(users)
+      .set({
+        passwordHash: hashedPassword,
+        resetPasswordTokenHash: null,
+        resetPasswordExpiresAt: null,
+        loginAttempts: 0,
+        lockUntil: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, user.id));
 
     return {
       status: 200,
@@ -282,13 +348,14 @@ export async function verifyEmail(body: unknown) {
   try {
     const parsed = verifySchema.parse(body);
     const email = parsed.email.toLowerCase();
+    const db = getPg();
 
-    const usersCollection = await dbConnect(collections.USERS);
-    const verificationCollection = await dbConnect(
-      collections.EMAIL_VERIFICATIONS,
-    );
+    const [user] = await db
+      .select({ id: users.id, isVerified: users.isVerified })
+      .from(users)
+      .where(eq(users.email, email))
+      .limit(1);
 
-    const user = await usersCollection.findOne({ email });
     if (!user) {
       return { status: 404, body: { message: "User not found" } };
     }
@@ -297,19 +364,21 @@ export async function verifyEmail(body: unknown) {
       return { status: 400, body: { message: "Email already verified" } };
     }
 
-    const verification = await verificationCollection.findOne(
-      {
-        $or: [{ userId: user._id }, { userId: user._id.toString() }],
-      },
-      { sort: { createdAt: -1, _id: -1 } },
-    );
+    const [verification] = await db
+      .select()
+      .from(emailVerifications)
+      .where(eq(emailVerifications.userId, user.id))
+      .orderBy(desc(emailVerifications.createdAt), desc(emailVerifications.id))
+      .limit(1);
 
     if (!verification) {
       return { status: 400, body: { message: "OTP not found or expired" } };
     }
 
     if (new Date() > verification.expiresAt) {
-      await verificationCollection.deleteOne({ _id: verification._id });
+      await db
+        .delete(emailVerifications)
+        .where(eq(emailVerifications.id, verification.id));
       return { status: 400, body: { message: "OTP expired" } };
     }
 
@@ -319,20 +388,22 @@ export async function verifyEmail(body: unknown) {
 
     const isMatch = await bcrypt.compare(parsed.otp, verification.otpHash);
     if (!isMatch) {
-      await verificationCollection.updateOne(
-        { _id: verification._id },
-        { $inc: { attempts: 1 } },
-      );
+      await db
+        .update(emailVerifications)
+        .set({ attempts: sql`${emailVerifications.attempts} + 1` })
+        .where(eq(emailVerifications.id, verification.id));
       return { status: 400, body: { message: "Invalid OTP" } };
     }
 
-    await usersCollection.updateOne(
-      { _id: user._id },
-      { $set: { isVerified: true, updatedAt: new Date() } },
-    );
+    await db.transaction(async (tx) => {
+      await tx
+        .update(users)
+        .set({ isVerified: true, updatedAt: new Date() })
+        .where(eq(users.id, user.id));
 
-    await verificationCollection.deleteMany({
-      $or: [{ userId: user._id }, { userId: user._id.toString() }],
+      await tx
+        .delete(emailVerifications)
+        .where(eq(emailVerifications.userId, user.id));
     });
 
     return {
@@ -344,21 +415,9 @@ export async function verifyEmail(body: unknown) {
       return { status: 400, body: { message: "Invalid input data" } };
     }
 
+    console.error("Verify email error:", error);
     return { status: 500, body: { message: "Something went wrong" } };
   }
-}
-
-function serializeSafeAuthUser(user: Record<string, any>) {
-  return {
-    id: user._id?.toString?.() ?? String(user._id),
-    email: user.email,
-    fullName: user.fullName || null,
-    role: user.role || "patient",
-    profileCompleted: Boolean(user.profileCompleted),
-    doctorId: user.doctorId?.toString?.() ?? null,
-    profileImage: user.profileImage || null,
-    provider: user.provider || "credentials",
-  };
 }
 
 export async function internalCredentialsLogin(body: unknown) {
@@ -372,9 +431,14 @@ export async function internalCredentialsLogin(body: unknown) {
     return { status: 400, body: { code: "INVALID_CREDENTIALS" } };
   }
 
-  const usersCollection = await dbConnect(collections.USERS);
-  const user = await usersCollection.findOne({ email });
-  if (!user || !user.password) {
+  const db = getPg();
+  const [user] = await db
+    .select()
+    .from(users)
+    .where(eq(users.email, email))
+    .limit(1);
+
+  if (!user || !user.passwordHash) {
     return { status: 401, body: { code: "INVALID_CREDENTIALS" } };
   }
   if (user.lockUntil && user.lockUntil > new Date()) {
@@ -384,23 +448,28 @@ export async function internalCredentialsLogin(body: unknown) {
     return { status: 403, body: { code: "EMAIL_NOT_VERIFIED" } };
   }
 
-  const isMatch = await bcrypt.compare(password, user.password);
+  const isMatch = await bcrypt.compare(password, user.passwordHash);
   if (!isMatch) {
     const attempts = (user.loginAttempts || 0) + 1;
-    const updateData: Record<string, unknown> = { loginAttempts: attempts };
-    if (attempts >= MAX_ATTEMPTS) {
-      updateData.lockUntil = new Date(Date.now() + LOCK_TIME);
-    }
-    await usersCollection.updateOne({ _id: user._id }, { $set: updateData });
+    const lockUntil =
+      attempts >= MAX_ATTEMPTS ? new Date(Date.now() + LOCK_TIME) : null;
+    await db
+      .update(users)
+      .set({
+        loginAttempts: attempts,
+        lockUntil,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, user.id));
     return { status: 401, body: { code: "INVALID_CREDENTIALS" } };
   }
 
-  await usersCollection.updateOne(
-    { _id: user._id },
-    { $set: { loginAttempts: 0, lockUntil: null } },
-  );
+  await db
+    .update(users)
+    .set({ loginAttempts: 0, lockUntil: null, updatedAt: new Date() })
+    .where(eq(users.id, user.id));
 
-  return { status: 200, body: { user: serializeSafeAuthUser(user) } };
+  return { status: 200, body: { user: await serializeSafeAuthUser(user) } };
 }
 
 export async function internalFindUserByEmail(body: unknown) {
@@ -409,13 +478,17 @@ export async function internalFindUserByEmail(body: unknown) {
   if (!parsed.success) {
     return { status: 400, body: { error: "Invalid email" } };
   }
-  const usersCollection = await dbConnect(collections.USERS);
-  const user = await usersCollection.findOne({
-    email: parsed.data.email.toLowerCase(),
-  });
+
+  const db = getPg();
+  const [user] = await db
+    .select()
+    .from(users)
+    .where(eq(users.email, parsed.data.email.toLowerCase()))
+    .limit(1);
+
   return {
     status: 200,
-    body: { user: user ? serializeSafeAuthUser(user) : null },
+    body: { user: user ? await serializeSafeAuthUser(user) : null },
   };
 }
 
@@ -424,7 +497,7 @@ export async function internalEnsureOAuthUser(body: unknown) {
     fullName: z.string().optional().nullable(),
     email: z.string().trim().email(),
     profileImage: z.string().optional().nullable(),
-    provider: z.string().default("google"),
+    provider: z.enum(["credentials", "google"]).default("google"),
   });
   const parsed = schema.safeParse(body);
   if (!parsed.success) {
@@ -432,8 +505,12 @@ export async function internalEnsureOAuthUser(body: unknown) {
   }
 
   const email = parsed.data.email.toLowerCase();
-  const usersCollection = await dbConnect(collections.USERS);
-  const existing = await usersCollection.findOne({ email });
+  const db = getPg();
+  const [existing] = await db
+    .select()
+    .from(users)
+    .where(eq(users.email, email))
+    .limit(1);
 
   if (existing) {
     if (existing.provider !== parsed.data.provider) {
@@ -445,36 +522,32 @@ export async function internalEnsureOAuthUser(body: unknown) {
         },
       };
     }
-    return { status: 200, body: { user: serializeSafeAuthUser(existing) } };
+    return {
+      status: 200,
+      body: { user: await serializeSafeAuthUser(existing) },
+    };
   }
 
   const now = new Date();
-  const insertResult = await usersCollection.insertOne({
-    fullName: parsed.data.fullName || null,
-    email,
-    password: null,
-    isVerified: true,
-    role: "patient",
-    provider: parsed.data.provider,
-    phone: null,
-    gender: null,
-    age: null,
-    address: {
-      street: null,
-      city: null,
-      country: null,
-      zipCode: null,
-    },
-    profileImage: parsed.data.profileImage || null,
-    status: "active",
-    profileCompleted: false,
-    createdAt: now,
-    updatedAt: now,
-  });
+  const [created] = await db
+    .insert(users)
+    .values({
+      fullName: parsed.data.fullName || null,
+      email,
+      passwordHash: null,
+      isVerified: true,
+      role: "patient",
+      provider: parsed.data.provider,
+      profileImage: parsed.data.profileImage || null,
+      status: "active",
+      profileCompleted: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .returning();
 
-  const created = await usersCollection.findOne({ _id: insertResult.insertedId });
   return {
     status: 201,
-    body: { user: created ? serializeSafeAuthUser(created) : null },
+    body: { user: created ? await serializeSafeAuthUser(created) : null },
   };
 }

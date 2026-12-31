@@ -1,5 +1,7 @@
+import { and, desc, eq, ilike } from "drizzle-orm";
 import type { Env } from "../../config/env.js";
-import { collections, dbConnect } from "../../db/mongo.js";
+import { getPg } from "../../db/postgres.js";
+import { doctors } from "../../db/schema/index.js";
 import { HttpError } from "../../middleware/error-handler.js";
 
 const SUPPORTED_SPECIALIZATIONS = [
@@ -30,10 +32,6 @@ const SPECIALIZATION_ALIASES: Record<
 
 function normalizeToken(value: string) {
   return value.toLowerCase().replace(/[^a-z]/g, "");
-}
-
-function escapeRegex(value: string) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function toCanonicalSpecialization(value: string | null | undefined) {
@@ -110,7 +108,10 @@ ${message}
   );
 
   if (!response.ok) {
-    throw new HttpError(502, `Gemini API request failed with status ${response.status}`);
+    throw new HttpError(
+      502,
+      `Gemini API request failed with status ${response.status}`,
+    );
   }
 
   const payload = (await response.json()) as {
@@ -140,29 +141,41 @@ ${message}
 }
 
 async function findDoctorsBySpecialization(specialization: string) {
-  const doctorCollection = await dbConnect(collections.DOCTORS);
-  const normalized = escapeRegex(specialization.toLowerCase().trim());
+  const db = getPg();
+  const normalized = specialization.trim();
 
-  const doctors = await doctorCollection
-    .find(
-      {
-        specialization: { $regex: `^${normalized}$`, $options: "i" },
-        approvalStatus: "approved",
-        status: "active",
-      },
-      { projection: { password: 0 } },
+  const rows = await db
+    .select({
+      id: doctors.id,
+      fullName: doctors.fullName,
+      specialization: doctors.specialization,
+      consultationFee: doctors.consultationFee,
+      experienceYears: doctors.experienceYears,
+      rating: doctors.rating,
+      profileImage: doctors.profileImage,
+    })
+    .from(doctors)
+    .where(
+      and(
+        ilike(doctors.specialization, normalized),
+        eq(doctors.approvalStatus, "approved"),
+        eq(doctors.status, "active"),
+      ),
     )
-    .sort({ rating: -1, experienceYears: -1, createdAt: -1 })
-    .limit(5)
-    .toArray();
+    .orderBy(
+      desc(doctors.rating),
+      desc(doctors.experienceYears),
+      desc(doctors.createdAt),
+    )
+    .limit(5);
 
-  return doctors.map((doctor) => ({
-    id: doctor._id?.toString?.() || "",
+  return rows.map((doctor) => ({
+    id: doctor.id,
     fullName: doctor.fullName,
     specialization: doctor.specialization,
-    consultationFee: doctor.consultationFee,
+    consultationFee: Number(doctor.consultationFee),
     experienceYears: doctor.experienceYears,
-    rating: doctor.rating,
+    rating: doctor.rating !== null ? Number(doctor.rating) : 0,
     profileImage: doctor.profileImage,
   }));
 }
@@ -183,17 +196,17 @@ export async function handleChat(message: string, env: Env) {
     };
   }
 
-  const doctors = await findDoctorsBySpecialization(specialization);
+  const matchedDoctors = await findDoctorsBySpecialization(specialization);
 
   return {
     success: true,
     specialization,
-    doctors,
+    doctors: matchedDoctors,
     urgency: aiResult.urgency,
     reason: aiResult.reason,
-    count: doctors.length,
+    count: matchedDoctors.length,
     message:
-      doctors.length > 0
+      matchedDoctors.length > 0
         ? `Based on your symptoms, ${specialization} is the best match.`
         : `No ${specialization} doctors are currently available. Please try again later.`,
   };

@@ -1,9 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { ObjectId, type Document } from "mongodb";
-import { collections, dbConnect } from "../../db/mongo.js";
-import { HttpError } from "../../middleware/error-handler.js";
-import type { SessionUser } from "../../middleware/auth.js";
+import { and, eq, ne } from "drizzle-orm";
 import type { Env } from "../../config/env.js";
+import { isMongoObjectId, isUuid, resolvePgUserId } from "../../db/id.js";
+import { getPg } from "../../db/postgres.js";
+import {
+  appointmentAuditLogs,
+  appointments,
+  doctors,
+  payments,
+  users,
+} from "../../db/schema/index.js";
+import type { SessionUser } from "../../middleware/auth.js";
+import { HttpError } from "../../middleware/error-handler.js";
 
 export interface PaymentTransaction {
   _id: string;
@@ -18,8 +26,8 @@ export interface PaymentTransaction {
     currency?: string;
     gateway?: string;
     appointmentId?: string;
-    completedAt?: Date | string;
-    initiatedAt?: Date | string;
+    completedAt?: Date | string | null;
+    initiatedAt?: Date | string | null;
   };
   videoSession?: Record<string, unknown>;
   updatedAt?: Date | string;
@@ -30,14 +38,10 @@ export interface PaymentTransaction {
   };
   patient?: {
     id?: string;
-    fullName?: string;
+    fullName?: string | null;
     email?: string;
-    phone?: string;
+    phone?: string | null;
   };
-}
-
-function isValidObjectId(value: unknown) {
-  return ObjectId.isValid(String(value || ""));
 }
 
 function buildConsultationLink(appointmentId: string, appUrl?: string) {
@@ -53,65 +57,97 @@ function getJoinWindow(appointmentDate: Date | string | number) {
   };
 }
 
+async function resolveAppointmentIdOrThrow(rawId: string): Promise<string> {
+  const id = rawId?.trim();
+  if (!id || (!isUuid(id) && !isMongoObjectId(id))) {
+    throw new HttpError(400, "Invalid appointment id");
+  }
+  if (isUuid(id)) return id;
+
+  const db = getPg();
+  const [row] = await db
+    .select({ id: appointments.id })
+    .from(appointments)
+    .where(eq(appointments.mongoId, id))
+    .limit(1);
+  if (!row) {
+    throw new HttpError(404, "Appointment not found");
+  }
+  return row.id;
+}
+
 export async function getPaymentTransactionDetails(
   transactionId: string,
 ): Promise<PaymentTransaction | null> {
   if (!transactionId) {
     throw new HttpError(400, "Transaction id is required");
   }
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const rows = await appointments
-    .aggregate([
-      { $match: { "payment.transactionId": transactionId } },
-      {
-        $lookup: {
-          from: "doctors",
-          localField: "doctor",
-          foreignField: "_id",
-          as: "doctorInfo",
-        },
+
+  const db = getPg();
+  const [row] = await db
+    .select({
+      payment: payments,
+      appt: appointments,
+      doctor: {
+        id: doctors.id,
+        fullName: doctors.fullName,
+        specialization: doctors.specialization,
       },
-      { $unwind: { path: "$doctorInfo", preserveNullAndEmptyArrays: true } },
-      {
-        $lookup: {
-          from: "users",
-          localField: "patient",
-          foreignField: "_id",
-          as: "patientInfo",
-        },
+      patient: {
+        id: users.id,
+        fullName: users.fullName,
+        email: users.email,
+        phone: users.phone,
       },
-      { $unwind: { path: "$patientInfo", preserveNullAndEmptyArrays: true } },
-      {
-        $project: {
-          _id: 1,
-          appointmentId: 1,
-          appointmentDate: 1,
-          status: 1,
-          paymentStatus: 1,
-          consultationType: 1,
-          symptoms: 1,
-          payment: 1,
-          videoSession: 1,
-          updatedAt: 1,
-          doctor: {
-            id: "$doctorInfo._id",
-            name: "$doctorInfo.fullName",
-            specialization: "$doctorInfo.specialization",
-          },
-          patient: {
-            id: "$patientInfo._id",
-            fullName: "$patientInfo.fullName",
-            email: "$patientInfo.email",
-            phone: "$patientInfo.phone",
-          },
-        },
-      },
-    ])
-    .toArray();
-  if (!rows[0]) return null;
+    })
+    .from(payments)
+    .innerJoin(appointments, eq(appointments.id, payments.appointmentId))
+    .leftJoin(doctors, eq(doctors.id, appointments.doctorId))
+    .leftJoin(users, eq(users.id, appointments.patientId))
+    .where(eq(payments.transactionId, transactionId))
+    .limit(1);
+
+  if (!row) return null;
+
   return {
-    ...rows[0],
-    _id: String(rows[0]._id),
+    _id: row.appt.id,
+    appointmentId: row.appt.appointmentCode,
+    appointmentDate: row.appt.appointmentDate,
+    status: row.appt.status,
+    paymentStatus: row.appt.paymentStatus,
+    consultationType: row.appt.consultationType,
+    symptoms: row.appt.symptoms,
+    payment: {
+      amount: Number(row.payment.amount),
+      currency: row.payment.currency,
+      gateway: row.payment.gateway,
+      appointmentId: row.appt.appointmentCode,
+      completedAt: row.payment.completedAt,
+      initiatedAt: row.payment.initiatedAt,
+    },
+    videoSession: {
+      provider: row.appt.videoProvider,
+      callId: row.appt.videoCallId,
+      meetingLink: row.appt.videoMeetingLink,
+      joinFrom: row.appt.videoJoinFrom,
+      joinUntil: row.appt.videoJoinUntil,
+    },
+    updatedAt: row.appt.updatedAt,
+    doctor: row.doctor
+      ? {
+          id: row.doctor.id,
+          name: row.doctor.fullName,
+          specialization: row.doctor.specialization,
+        }
+      : undefined,
+    patient: row.patient
+      ? {
+          id: row.patient.id,
+          fullName: row.patient.fullName,
+          email: row.patient.email,
+          phone: row.patient.phone,
+        }
+      : undefined,
   };
 }
 
@@ -120,51 +156,60 @@ export async function initializePayment(
   appointmentId: string,
   env: Env,
 ) {
-  if (!isValidObjectId(appointmentId)) {
-    throw new HttpError(400, "Invalid appointment id");
-  }
-  if (!isValidObjectId(user.id)) {
+  const pgAppointmentId = await resolveAppointmentIdOrThrow(appointmentId);
+  const pgUserId = await resolvePgUserId({ id: user.id, email: user.email });
+  if (!pgUserId) {
     throw new HttpError(401, "Unauthorized");
   }
 
-  const [appointments, users, doctors] = await Promise.all([
-    dbConnect<Document>(collections.APPOINTMENTS),
-    dbConnect<Document>(collections.USERS),
-    dbConnect<Document>(collections.DOCTORS),
-  ]);
-  const appointment = await appointments.findOne({
-    _id: new ObjectId(appointmentId),
-    patient: new ObjectId(user.id),
-  });
+  const db = getPg();
+  const [appointment] = await db
+    .select()
+    .from(appointments)
+    .where(
+      and(
+        eq(appointments.id, pgAppointmentId),
+        eq(appointments.patientId, pgUserId),
+      ),
+    )
+    .limit(1);
+
   if (!appointment) {
     throw new HttpError(404, "Appointment not found");
   }
   if (appointment.paymentStatus === "paid") {
     throw new HttpError(409, "Appointment already paid");
   }
-  if (appointment.status !== "PendingPayment") {
+  if (appointment.status !== "pending_payment") {
     throw new HttpError(
       409,
       "Only pending-payment appointments can be paid",
     );
   }
 
+  const [[patient], [doctor]] = await Promise.all([
+    db.select().from(users).where(eq(users.id, pgUserId)).limit(1),
+    db
+      .select()
+      .from(doctors)
+      .where(eq(doctors.id, appointment.doctorId))
+      .limit(1),
+  ]);
+
   const transactionId = randomUUID();
-  const payableAmount = Number(appointment.payment?.amount || 500);
+  const payableAmount = Number(doctor?.consultationFee || 500);
   const doctorRate = 0.8;
   const platformRate = 0.2;
   const doctorAmount = Number((payableAmount * doctorRate).toFixed(2));
   const platformAmount = Number((payableAmount * platformRate).toFixed(2));
 
-  const [patient, doctor] = await Promise.all([
-    users.findOne({ _id: new ObjectId(user.id) }),
-    doctors.findOne({ _id: appointment.doctor }),
-  ]);
   const appUrl = env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
   const customerName = patient?.fullName || user.name || "Shifa Patient";
   const customerEmail = patient?.email || user.email || "patient@shifa.app";
   const customerPhone = patient?.phone || "01700000000";
-  const customerAddress = patient?.address || {};
+  const street = patient?.addressStreet || "N/A";
+  const city = patient?.addressCity || "Dhaka";
+  const zipCode = patient?.addressZipCode || "1000";
 
   const data = new URLSearchParams({
     total_amount: String(payableAmount),
@@ -182,20 +227,20 @@ export async function initializePayment(
     product_profile: "general",
     cus_name: customerName,
     cus_email: customerEmail,
-    cus_add1: customerAddress?.street || "N/A",
-    cus_add2: customerAddress?.street || "N/A",
-    cus_city: customerAddress?.city || "Dhaka",
-    cus_state: customerAddress?.city || "Dhaka",
-    cus_postcode: customerAddress?.zipCode || "1000",
+    cus_add1: street,
+    cus_add2: street,
+    cus_city: city,
+    cus_state: city,
+    cus_postcode: zipCode,
     cus_country: "Bangladesh",
     cus_phone: customerPhone,
     cus_fax: customerPhone,
     ship_name: customerName,
-    ship_add1: customerAddress?.street || "N/A",
-    ship_add2: customerAddress?.street || "N/A",
-    ship_city: customerAddress?.city || "Dhaka",
-    ship_state: customerAddress?.city || "Dhaka",
-    ship_postcode: customerAddress?.zipCode || "1000",
+    ship_add1: street,
+    ship_add2: street,
+    ship_city: city,
+    ship_state: city,
+    ship_postcode: zipCode,
     ship_country: "Bangladesh",
     store_id: env.STORE_ID || "",
     store_passwd: env.STORE_PASSWD || "",
@@ -205,6 +250,7 @@ export async function initializePayment(
     env.SSL_MODE === "production"
       ? "https://securepay.sslcommerz.com/gwprocess/v4/api.php"
       : "https://sandbox.sslcommerz.com/gwprocess/v4/api.php";
+
   let response: Response;
   try {
     response = await fetch(gatewayUrl, {
@@ -225,47 +271,61 @@ export async function initializePayment(
   }
 
   const now = new Date();
-  await appointments.updateOne(
-    { _id: appointment._id },
-    ({
-      $set: {
-        paymentStatus: "unpaid",
-        payment: {
-          ...(appointment.payment || {}),
-          status: "pending",
-          amount: payableAmount,
-          currency: "BDT",
+  await db.transaction(async (tx) => {
+    await tx
+      .insert(payments)
+      .values({
+        appointmentId: appointment.id,
+        transactionId,
+        gateway: "sslcommerz",
+        status: "pending",
+        amount: payableAmount.toFixed(2),
+        currency: "BDT",
+        doctorRate: doctorRate.toFixed(4),
+        platformRate: platformRate.toFixed(4),
+        doctorAmount: doctorAmount.toFixed(2),
+        platformAmount: platformAmount.toFixed(2),
+        customerSnapshot: {
+          name: customerName,
+          email: customerEmail,
+          phone: customerPhone,
+        },
+        initiatedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: payments.appointmentId,
+        set: {
           transactionId,
-          gateway: "sslcommerz",
-          appointmentId: appointment.appointmentId,
-          customer: {
+          status: "pending",
+          amount: payableAmount.toFixed(2),
+          doctorAmount: doctorAmount.toFixed(2),
+          platformAmount: platformAmount.toFixed(2),
+          customerSnapshot: {
             name: customerName,
             email: customerEmail,
             phone: customerPhone,
           },
-          distribution: {
-            model: "doctor-platform-v1",
-            doctorRate,
-            platformRate,
-            doctorAmount,
-            platformAmount,
-            calculatedAt: now,
-          },
           initiatedAt: now,
+          updatedAt: now,
         },
-        updatedAt: now,
-      },
-      $push: {
-        auditTrail: {
-          action: "Payment initiated",
-          performedBy: "Patient",
-          from: appointment.status,
-          to: appointment.status,
-          at: now,
-        },
-      },
-    }) as any,
-  );
+      });
+
+    await tx
+      .update(appointments)
+      .set({ paymentStatus: "unpaid", updatedAt: now })
+      .where(eq(appointments.id, appointment.id));
+
+    await tx.insert(appointmentAuditLogs).values({
+      appointmentId: appointment.id,
+      action: "Payment initiated",
+      performedBy: "Patient",
+      fromStatus: appointment.status,
+      toStatus: appointment.status,
+      createdAt: now,
+    });
+  });
 
   return { url: gateway.GatewayPageURL };
 }
@@ -311,18 +371,23 @@ export async function verifyAndConfirmSslcommerzPayment(
     throw new HttpError(400, "tran_id mismatch");
   }
 
-  const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const appointment = await appointments.findOne({
-    "payment.transactionId": tranId,
-  });
-  if (!appointment) {
+  const db = getPg();
+  const [row] = await db
+    .select({
+      payment: payments,
+      appt: appointments,
+    })
+    .from(payments)
+    .innerJoin(appointments, eq(appointments.id, payments.appointmentId))
+    .where(eq(payments.transactionId, tranId))
+    .limit(1);
+
+  if (!row) {
     throw new HttpError(404, "Appointment not found");
   }
 
-  const expectedAmount = Number(appointment.payment?.amount);
-  const paidAmount = Number(
-    validation.amount ?? validation.currency_amount,
-  );
+  const expectedAmount = Number(row.payment.amount);
+  const paidAmount = Number(validation.amount ?? validation.currency_amount);
   if (
     !Number.isFinite(paidAmount) ||
     Math.abs(paidAmount - expectedAmount) > 0.01
@@ -330,74 +395,70 @@ export async function verifyAndConfirmSslcommerzPayment(
     throw new HttpError(400, "Amount mismatch");
   }
 
-  if (appointment.paymentStatus !== "paid") {
+  if (row.appt.paymentStatus !== "paid") {
     const doctorRate = 0.8;
     const platformRate = 0.2;
     const doctorAmount = Number((expectedAmount * doctorRate).toFixed(2));
     const platformAmount = Number((expectedAmount * platformRate).toFixed(2));
     const now = new Date();
-    const updatePayload: Document = {
-      $set: {
-        paymentStatus: "paid",
-        status: "Approved",
-        "payment.status": "completed",
-        "payment.completedAt": now,
-        "payment.valId": valId,
-        "payment.gatewayStatus": gatewayStatus,
-        "payment.distribution": {
-          model: "doctor-platform-v1",
-          doctorRate,
-          platformRate,
-          doctorAmount,
-          platformAmount,
-          calculatedAt: now,
-        },
-        updatedAt: now,
-      },
-      $push: {
-        auditTrail: {
-          action: "Payment confirmed via IPN",
-          performedBy: "System",
-          from: appointment.status,
-          to: "Approved",
-          at: now,
-        },
-      },
+
+    const apptUpdate: Partial<typeof appointments.$inferInsert> = {
+      paymentStatus: "paid",
+      status: "approved",
+      updatedAt: now,
     };
 
-    if (appointment.consultationType === "video") {
-      const callId =
-        appointment.videoSession?.callId ||
-        `consultation_${appointment._id.toString()}`;
-      const meetingLink = buildConsultationLink(
-        appointment._id.toString(),
+    if (row.appt.consultationType === "video") {
+      const { joinFrom, joinUntil } = getJoinWindow(row.appt.appointmentDate);
+      apptUpdate.videoProvider = "stream";
+      apptUpdate.videoCallId =
+        row.appt.videoCallId || `consultation_${row.appt.id}`;
+      apptUpdate.videoMeetingLink = buildConsultationLink(
+        row.appt.id,
         env.NEXT_PUBLIC_APP_URL,
       );
-      const { joinFrom, joinUntil } = getJoinWindow(
-        appointment.appointmentDate,
-      );
-      updatePayload.$set.videoSession = {
-        provider: "stream",
-        ...(appointment.videoSession || {}),
-        callId,
-        meetingLink,
-        joinFrom,
-        joinUntil,
-        patientUserId: appointment.patient.toString(),
-        doctorUserId: appointment.doctor.toString(),
-        createdAt: now,
-      };
+      apptUpdate.videoJoinFrom = joinFrom;
+      apptUpdate.videoJoinUntil = joinUntil;
     }
 
-    await appointments.findOneAndUpdate(
-      {
-        "payment.transactionId": tranId,
-        paymentStatus: { $ne: "paid" },
-      },
-      updatePayload,
-      { returnDocument: "after" },
-    );
+    await db.transaction(async (tx) => {
+      const updated = await tx
+        .update(appointments)
+        .set(apptUpdate)
+        .where(
+          and(
+            eq(appointments.id, row.appt.id),
+            ne(appointments.paymentStatus, "paid"),
+          ),
+        )
+        .returning({ id: appointments.id });
+
+      if (updated.length > 0) {
+        await tx
+          .update(payments)
+          .set({
+            status: "completed",
+            completedAt: now,
+            valId,
+            gatewayStatus,
+            doctorAmount: doctorAmount.toFixed(2),
+            platformAmount: platformAmount.toFixed(2),
+            updatedAt: now,
+          })
+          .where(eq(payments.id, row.payment.id));
+
+        await tx.insert(appointmentAuditLogs).values({
+          appointmentId: row.appt.id,
+          action: "Payment confirmed via IPN",
+          performedBy: "System",
+          fromStatus: row.appt.status,
+          toStatus: "approved",
+          createdAt: now,
+        });
+      }
+    });
   }
+
   return getPaymentTransactionDetails(tranId);
 }
 
