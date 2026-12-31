@@ -347,3 +347,134 @@ export async function verifyEmail(body: unknown) {
     return { status: 500, body: { message: "Something went wrong" } };
   }
 }
+
+function serializeSafeAuthUser(user: Record<string, any>) {
+  return {
+    id: user._id?.toString?.() ?? String(user._id),
+    email: user.email,
+    fullName: user.fullName || null,
+    role: user.role || "patient",
+    profileCompleted: Boolean(user.profileCompleted),
+    doctorId: user.doctorId?.toString?.() ?? null,
+    profileImage: user.profileImage || null,
+    provider: user.provider || "credentials",
+  };
+}
+
+export async function internalCredentialsLogin(body: unknown) {
+  let email: string;
+  let password: string;
+  try {
+    const parsed = loginSchema.parse(body);
+    email = parsed.email.toLowerCase();
+    password = parsed.password;
+  } catch {
+    return { status: 400, body: { code: "INVALID_CREDENTIALS" } };
+  }
+
+  const usersCollection = await dbConnect(collections.USERS);
+  const user = await usersCollection.findOne({ email });
+  if (!user || !user.password) {
+    return { status: 401, body: { code: "INVALID_CREDENTIALS" } };
+  }
+  if (user.lockUntil && user.lockUntil > new Date()) {
+    return { status: 403, body: { code: "ACCOUNT_LOCKED" } };
+  }
+  if (user.isVerified === false) {
+    return { status: 403, body: { code: "EMAIL_NOT_VERIFIED" } };
+  }
+
+  const isMatch = await bcrypt.compare(password, user.password);
+  if (!isMatch) {
+    const attempts = (user.loginAttempts || 0) + 1;
+    const updateData: Record<string, unknown> = { loginAttempts: attempts };
+    if (attempts >= MAX_ATTEMPTS) {
+      updateData.lockUntil = new Date(Date.now() + LOCK_TIME);
+    }
+    await usersCollection.updateOne({ _id: user._id }, { $set: updateData });
+    return { status: 401, body: { code: "INVALID_CREDENTIALS" } };
+  }
+
+  await usersCollection.updateOne(
+    { _id: user._id },
+    { $set: { loginAttempts: 0, lockUntil: null } },
+  );
+
+  return { status: 200, body: { user: serializeSafeAuthUser(user) } };
+}
+
+export async function internalFindUserByEmail(body: unknown) {
+  const schema = z.object({ email: z.string().trim().email() });
+  const parsed = schema.safeParse(body);
+  if (!parsed.success) {
+    return { status: 400, body: { error: "Invalid email" } };
+  }
+  const usersCollection = await dbConnect(collections.USERS);
+  const user = await usersCollection.findOne({
+    email: parsed.data.email.toLowerCase(),
+  });
+  return {
+    status: 200,
+    body: { user: user ? serializeSafeAuthUser(user) : null },
+  };
+}
+
+export async function internalEnsureOAuthUser(body: unknown) {
+  const schema = z.object({
+    fullName: z.string().optional().nullable(),
+    email: z.string().trim().email(),
+    profileImage: z.string().optional().nullable(),
+    provider: z.string().default("google"),
+  });
+  const parsed = schema.safeParse(body);
+  if (!parsed.success) {
+    return { status: 400, body: { error: "Invalid OAuth user payload" } };
+  }
+
+  const email = parsed.data.email.toLowerCase();
+  const usersCollection = await dbConnect(collections.USERS);
+  const existing = await usersCollection.findOne({ email });
+
+  if (existing) {
+    if (existing.provider !== parsed.data.provider) {
+      return {
+        status: 409,
+        body: {
+          error:
+            "This email is already registered using email/password login.",
+        },
+      };
+    }
+    return { status: 200, body: { user: serializeSafeAuthUser(existing) } };
+  }
+
+  const now = new Date();
+  const insertResult = await usersCollection.insertOne({
+    fullName: parsed.data.fullName || null,
+    email,
+    password: null,
+    isVerified: true,
+    role: "patient",
+    provider: parsed.data.provider,
+    phone: null,
+    gender: null,
+    age: null,
+    address: {
+      street: null,
+      city: null,
+      country: null,
+      zipCode: null,
+    },
+    profileImage: parsed.data.profileImage || null,
+    status: "active",
+    profileCompleted: false,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  const created = await usersCollection.findOne({ _id: insertResult.insertedId });
+  return {
+    status: 201,
+    body: { user: created ? serializeSafeAuthUser(created) : null },
+  };
+}

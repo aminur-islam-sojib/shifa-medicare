@@ -5,6 +5,7 @@ import { HttpError } from "../../middleware/error-handler.js";
 import {
   checkAvailabilityConflicts,
   getDoctorAvailabilityByDoctorId,
+  getDoctorById,
   getDoctors,
   submitBecomeDoctorApplication,
   updateDoctorAvailability,
@@ -102,6 +103,20 @@ export function createDoctorsRouter(auth: ReturnType<typeof createAuthMiddleware
         success: false,
         message: "Failed to submit application",
       });
+    }
+  });
+
+  router.get("/:id", async (req, res) => {
+    try {
+      const doctor = await getDoctorById(String(req.params.id));
+      res.status(200).json(doctor);
+    } catch (error) {
+      if (error instanceof HttpError) {
+        res.status(error.status).json({ error: error.message });
+        return;
+      }
+      console.error("GET /api/doctors/:id failed:", error);
+      res.status(500).json({ error: "Failed to fetch doctor" });
     }
   });
 

@@ -1,4 +1,5 @@
 import { Router, type Response } from "express";
+import { z } from "zod";
 import type { createAuthMiddleware } from "../../middleware/auth.js";
 import { HttpError } from "../../middleware/error-handler.js";
 import bcrypt from "bcryptjs";
@@ -18,6 +19,21 @@ import {
   runAdminAppointmentAction,
 } from "./admin.service.js";
 
+const bulkIdsSchema = z.array(z.string().min(1)).min(1).max(100);
+const adminProfilePatchSchema = z.object({
+  fullName: z.string().trim().min(1).max(120).optional(),
+  phone: z.string().trim().max(32).nullable().optional(),
+  profileImage: z.string().trim().url().nullable().optional(),
+  timezone: z.string().trim().min(1).max(64).optional(),
+  notifications: z
+    .object({
+      productUpdates: z.boolean().optional(),
+      securityAlerts: z.boolean().optional(),
+      moderationDigest: z.boolean().optional(),
+    })
+    .optional(),
+});
+
 export function createAdminRouter(
   auth: ReturnType<typeof createAuthMiddleware>,
 ) {
@@ -26,7 +42,7 @@ export function createAdminRouter(
   router.get("/analytics/overview", auth.requireRole("admin"), async (req, res) => {
     try {
       const analytics = await getAdminOverviewAnalytics(req.query.range);
-      res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=300");
+      res.setHeader("Cache-Control", "private, no-store, max-age=0");
       res.status(200).json({
         success: true,
         message: "Admin overview analytics fetched",
@@ -99,9 +115,12 @@ export function createAdminRouter(
 
   router.post("/patients/bulk-moderate", auth.requireRole("admin"), async (req, res) => {
     try {
-      const body = req.body as { ids?: string[]; action?: string; reason?: string; durationDays?: number };
+      const body = req.body as { ids?: unknown; action?: string; reason?: string; durationDays?: number };
+      const parsedIds = bulkIdsSchema.safeParse(body.ids);
+      if (!parsedIds.success) throw new HttpError(400, "ids must be a non-empty array (max 100)");
+      if (!body.action) throw new HttpError(400, "Action is required");
       const results = await Promise.all(
-        (body.ids || []).map((id) =>
+        parsedIds.data.map((id) =>
           moderateAdminPatient(id, String(body.action), body.reason, body.durationDays),
         ),
       );
@@ -129,9 +148,12 @@ export function createAdminRouter(
 
   router.post("/appointments/bulk-action", auth.requireRole("admin"), async (req, res) => {
     try {
-      const body = req.body as { ids?: string[]; action?: string; reason?: string };
+      const body = req.body as { ids?: unknown; action?: string; reason?: string };
+      const parsedIds = bulkIdsSchema.safeParse(body.ids);
+      if (!parsedIds.success) throw new HttpError(400, "ids must be a non-empty array (max 100)");
+      if (!body.action) throw new HttpError(400, "Action is required");
       const results = await Promise.all(
-        (body.ids || []).map((id) =>
+        parsedIds.data.map((id) =>
           runAdminAppointmentAction(id, String(body.action), body.reason),
         ),
       );
@@ -166,10 +188,12 @@ export function createAdminRouter(
 
   router.post("/doctors/bulk-moderate", auth.requireRole("admin"), async (req, res) => {
     try {
-      const body = req.body as { ids?: string[]; action?: "approve" | "reject" | "suspend" | "ban" | "reactivate"; reason?: string };
+      const body = req.body as { ids?: unknown; action?: "approve" | "reject" | "suspend" | "ban" | "reactivate"; reason?: string };
+      const parsedIds = bulkIdsSchema.safeParse(body.ids);
+      if (!parsedIds.success) throw new HttpError(400, "ids must be a non-empty array (max 100)");
       if (!body.action) throw new HttpError(400, "Action is required");
       const results = await Promise.all(
-        (body.ids || []).map((id) => moderateAdminDoctor(id, body.action!, body.reason)),
+        parsedIds.data.map((id) => moderateAdminDoctor(id, body.action!, body.reason)),
       );
       res.status(200).json({ success: true, message: "Bulk doctor moderation completed", data: results });
     } catch (error) { sendError(res, error); }
@@ -215,20 +239,28 @@ export function createAdminRouter(
 
   router.patch("/profile", auth.requireRole("admin"), async (req, res) => {
     try {
-      const body = req.body as Record<string, unknown>;
+      const parsed = adminProfilePatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new HttpError(400, "Invalid profile payload");
+      }
+      const updates: Record<string, unknown> = { updatedAt: new Date() };
+      if (parsed.data.fullName !== undefined) updates.fullName = parsed.data.fullName;
+      if (parsed.data.phone !== undefined) updates.phone = parsed.data.phone;
+      if (parsed.data.profileImage !== undefined) updates.profileImage = parsed.data.profileImage;
+      if (parsed.data.timezone !== undefined) updates["preferences.timezone"] = parsed.data.timezone;
+      if (parsed.data.notifications !== undefined) {
+        updates["preferences.notifications"] = parsed.data.notifications;
+      }
       const users = await dbConnect(collections.USERS);
       await users.updateOne(
         { _id: new ObjectId(req.user!.id) },
-        { $set: {
-          fullName: body.fullName,
-          phone: body.phone,
-          profileImage: body.profileImage,
-          "preferences.timezone": body.timezone,
-          "preferences.notifications": body.notifications,
-          updatedAt: new Date(),
-        } },
+        { $set: updates },
       );
-      res.status(200).json({ success: true, message: "Profile updated", data: await users.findOne({ _id: new ObjectId(req.user!.id) }) });
+      const updated = await users.findOne(
+        { _id: new ObjectId(req.user!.id) },
+        { projection: { password: 0, resetPasswordToken: 0, resetPasswordExpires: 0 } },
+      );
+      res.status(200).json({ success: true, message: "Profile updated", data: updated });
     } catch (error) { sendError(res, error); }
   });
 

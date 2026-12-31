@@ -66,7 +66,6 @@ export async function createVideoToken(
   const canBypass = env.NODE_ENV !== "production";
   if (
     !JOINABLE_STATUSES.includes(String(appointment.status)) &&
-    !isPaidVideo &&
     !canBypass
   ) {
     throw new HttpError(

@@ -11,6 +11,24 @@ function serialize<T>(value: T): T {
   }));
 }
 
+const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+function startOfDay(date: Date) {
+  const copy = new Date(date);
+  copy.setHours(0, 0, 0, 0);
+  return copy;
+}
+
+function toNumber(value: unknown) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  return 0;
+}
+
+function formatDayLabel(dateValue: Date | string | number) {
+  const date = new Date(dateValue);
+  return `${date.getMonth() + 1}/${date.getDate()}`;
+}
+
 function resolveRange(key: unknown) {
   const normalized =
     key === "24h" || key === "7d" || key === "30d" || key === "mtd"
@@ -22,36 +40,272 @@ function resolveRange(key: unknown) {
     normalized === "24h"
       ? new Date(now.getTime() - 24 * 60 * 60 * 1000)
       : normalized === "7d"
-        ? new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000)
+        ? startOfDay(new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000))
         : normalized === "30d"
-          ? new Date(now.getTime() - 29 * 24 * 60 * 60 * 1000)
-          : new Date(now.getFullYear(), now.getMonth(), 1);
+          ? startOfDay(new Date(now.getTime() - 29 * 24 * 60 * 60 * 1000))
+          : new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
   return { key: normalized, start, end };
 }
 
 export async function getAdminOverviewAnalytics(rawRange: unknown) {
   const range = resolveRange(rawRange);
+  const { start, end } = range;
+  const failuresWindowStart = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const failureThresholdDate = new Date(Date.now() - 60 * 60 * 1000);
   const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
-  const [totalTransactions, completedTransactions, totalRevenueRows, completedConsultations] =
-    await Promise.all([
-      appointments.countDocuments({
-        createdAt: { $gte: range.start, $lte: range.end },
-        "payment.transactionId": { $exists: true, $ne: null },
-      }),
-      appointments.countDocuments({
-        createdAt: { $gte: range.start, $lte: range.end },
-        paymentStatus: "paid",
-      }),
-      appointments.aggregate([
-        { $match: { createdAt: { $gte: range.start, $lte: range.end }, paymentStatus: "paid" } },
-        { $group: { _id: null, totalRevenue: { $sum: { $ifNull: ["$payment.amount", 0] } } } },
-      ]).toArray(),
-      appointments.countDocuments({
-        createdAt: { $gte: range.start, $lte: range.end },
-        status: { $in: ["completed", "complete", "Completed"] },
-      }),
-    ]);
-  const totalRevenue = Number(totalRevenueRows[0]?.totalRevenue || 0);
+
+  const [
+    totalTransactions,
+    completedTransactions,
+    pendingTransactions,
+    failedTransactions,
+    paymentFailures24h,
+    completedConsultations,
+    revenueAgg,
+    revenueTrend,
+    transactionTrend,
+    paymentStatus,
+    paymentFunnel,
+    specializationBreakdown,
+    transactionHeatmap,
+    topDoctors,
+  ] = await Promise.all([
+    appointments.countDocuments({
+      createdAt: { $gte: start, $lte: end },
+      "payment.transactionId": { $exists: true, $ne: null },
+    }),
+    appointments.countDocuments({
+      createdAt: { $gte: start, $lte: end },
+      paymentStatus: "paid",
+    }),
+    appointments.countDocuments({
+      createdAt: { $gte: start, $lte: end },
+      paymentStatus: "unpaid",
+      "payment.initiatedAt": { $exists: true },
+      updatedAt: { $gte: failureThresholdDate },
+    }),
+    appointments.countDocuments({
+      createdAt: { $gte: start, $lte: end },
+      paymentStatus: "unpaid",
+      "payment.initiatedAt": { $exists: true },
+      updatedAt: { $lt: failureThresholdDate },
+    }),
+    appointments.countDocuments({
+      createdAt: { $gte: failuresWindowStart, $lte: end },
+      paymentStatus: "unpaid",
+      "payment.initiatedAt": { $exists: true },
+      updatedAt: { $lt: failureThresholdDate },
+    }),
+    appointments.countDocuments({
+      createdAt: { $gte: start, $lte: end },
+      status: { $in: ["completed", "complete", "Completed"] },
+    }),
+    appointments
+      .aggregate([
+        {
+          $match: {
+            createdAt: { $gte: start, $lte: end },
+            paymentStatus: "paid",
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            totalRevenue: { $sum: { $ifNull: ["$payment.amount", 0] } },
+          },
+        },
+      ])
+      .toArray(),
+    appointments
+      .aggregate([
+        {
+          $match: {
+            paymentStatus: "paid",
+            "payment.completedAt": { $gte: start, $lte: end },
+          },
+        },
+        {
+          $group: {
+            _id: {
+              $dateToString: {
+                format: "%Y-%m-%d",
+                date: "$payment.completedAt",
+              },
+            },
+            revenue: { $sum: { $ifNull: ["$payment.amount", 0] } },
+          },
+        },
+        { $sort: { _id: 1 } },
+      ])
+      .toArray(),
+    appointments
+      .aggregate([
+        {
+          $match: {
+            createdAt: { $gte: start, $lte: end },
+            "payment.transactionId": { $exists: true, $ne: null },
+          },
+        },
+        {
+          $group: {
+            _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+            transactions: { $sum: 1 },
+          },
+        },
+        { $sort: { _id: 1 } },
+      ])
+      .toArray(),
+    appointments
+      .aggregate([
+        {
+          $match: {
+            createdAt: { $gte: start, $lte: end },
+            "payment.transactionId": { $exists: true, $ne: null },
+          },
+        },
+        {
+          $group: {
+            _id: "$paymentStatus",
+            value: { $sum: 1 },
+          },
+        },
+      ])
+      .toArray(),
+    appointments
+      .aggregate([
+        {
+          $match: {
+            createdAt: { $gte: start, $lte: end },
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            created: { $sum: 1 },
+            initiated: {
+              $sum: {
+                $cond: [{ $ifNull: ["$payment.initiatedAt", false] }, 1, 0],
+              },
+            },
+            paid: {
+              $sum: {
+                $cond: [{ $eq: ["$paymentStatus", "paid"] }, 1, 0],
+              },
+            },
+            completed: {
+              $sum: {
+                $cond: [
+                  {
+                    $in: [
+                      { $toLower: { $ifNull: ["$status", ""] } },
+                      ["completed", "complete"],
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ])
+      .toArray(),
+    appointments
+      .aggregate([
+        {
+          $match: {
+            createdAt: { $gte: start, $lte: end },
+            paymentStatus: "paid",
+          },
+        },
+        {
+          $lookup: {
+            from: collections.DOCTORS,
+            localField: "doctor",
+            foreignField: "_id",
+            as: "doctorInfo",
+          },
+        },
+        {
+          $unwind: {
+            path: "$doctorInfo",
+            preserveNullAndEmptyArrays: true,
+          },
+        },
+        {
+          $group: {
+            _id: { $ifNull: ["$doctorInfo.specialization", "Unknown"] },
+            transactions: { $sum: 1 },
+            revenue: { $sum: { $ifNull: ["$payment.amount", 0] } },
+          },
+        },
+        { $sort: { transactions: -1 } },
+        { $limit: 8 },
+      ])
+      .toArray(),
+    appointments
+      .aggregate([
+        {
+          $match: {
+            createdAt: { $gte: start, $lte: end },
+            "payment.transactionId": { $exists: true, $ne: null },
+          },
+        },
+        {
+          $group: {
+            _id: {
+              dayOfWeek: { $dayOfWeek: "$createdAt" },
+              hour: { $hour: "$createdAt" },
+            },
+            transactions: { $sum: 1 },
+          },
+        },
+        { $sort: { "_id.dayOfWeek": 1, "_id.hour": 1 } },
+      ])
+      .toArray(),
+    appointments
+      .aggregate([
+        {
+          $match: {
+            createdAt: { $gte: start, $lte: end },
+            paymentStatus: "paid",
+          },
+        },
+        {
+          $lookup: {
+            from: collections.DOCTORS,
+            localField: "doctor",
+            foreignField: "_id",
+            as: "doctorInfo",
+          },
+        },
+        {
+          $unwind: {
+            path: "$doctorInfo",
+            preserveNullAndEmptyArrays: true,
+          },
+        },
+        {
+          $group: {
+            _id: {
+              doctorName: {
+                $ifNull: ["$doctorInfo.fullName", "Unknown doctor"],
+              },
+              specialization: {
+                $ifNull: ["$doctorInfo.specialization", "Unknown"],
+              },
+            },
+            transactions: { $sum: 1 },
+            revenue: { $sum: { $ifNull: ["$payment.amount", 0] } },
+          },
+        },
+        { $sort: { transactions: -1 } },
+        { $limit: 5 },
+      ])
+      .toArray(),
+  ]);
+
+  const totalRevenue = toNumber(revenueAgg?.[0]?.totalRevenue);
   const averageTransactionValue =
     completedTransactions > 0
       ? Number((totalRevenue / completedTransactions).toFixed(2))
@@ -60,36 +314,67 @@ export async function getAdminOverviewAnalytics(rawRange: unknown) {
     totalTransactions > 0
       ? Number(((completedTransactions / totalTransactions) * 100).toFixed(2))
       : 0;
+
   return serialize({
     dateRange: {
       key: range.key,
-      startDate: range.start.toISOString(),
-      endDate: range.end.toISOString(),
+      startDate: start.toISOString(),
+      endDate: end.toISOString(),
     },
     kpis: {
       totalTransactions,
       completedTransactions,
-      pendingTransactions: 0,
-      failedTransactions: 0,
-      paymentFailures24h: 0,
+      pendingTransactions,
+      failedTransactions,
+      paymentFailures24h,
       completedConsultations,
       totalRevenue,
       averageTransactionValue,
       paymentSuccessRate,
     },
     charts: {
-      revenueTrend: [],
-      transactionTrend: [],
-      paymentStatus: [],
+      revenueTrend: revenueTrend.map((row) => ({
+        label: formatDayLabel(row._id),
+        revenue: toNumber(row.revenue),
+      })),
+      transactionTrend: transactionTrend.map((row) => ({
+        label: formatDayLabel(row._id),
+        transactions: toNumber(row.transactions),
+      })),
+      paymentStatus: paymentStatus.map((row) => ({
+        label: String(row._id || "unknown"),
+        value: toNumber(row.value),
+      })),
       paymentFunnel: [
-        { label: "Created", value: totalTransactions },
-        { label: "Payment Initiated", value: totalTransactions },
-        { label: "Paid", value: completedTransactions },
-        { label: "Consultation Completed", value: completedConsultations },
+        { label: "Created", value: toNumber(paymentFunnel?.[0]?.created) },
+        {
+          label: "Payment Initiated",
+          value: toNumber(paymentFunnel?.[0]?.initiated),
+        },
+        { label: "Paid", value: toNumber(paymentFunnel?.[0]?.paid) },
+        {
+          label: "Consultation Completed",
+          value: toNumber(paymentFunnel?.[0]?.completed),
+        },
       ],
-      specializationBreakdown: [],
-      transactionHeatmap: [],
-      topDoctors: [],
+      specializationBreakdown: specializationBreakdown.map((row) => ({
+        specialization: String(row._id || "Unknown"),
+        transactions: toNumber(row.transactions),
+        revenue: toNumber(row.revenue),
+      })),
+      transactionHeatmap: transactionHeatmap.map((row) => ({
+        day: DAY_NAMES[
+          Math.max(0, Math.min(6, toNumber(row._id?.dayOfWeek) - 1))
+        ],
+        hour: toNumber(row._id?.hour),
+        transactions: toNumber(row.transactions),
+      })),
+      topDoctors: topDoctors.map((row) => ({
+        doctorName: String(row._id?.doctorName || "Unknown doctor"),
+        specialization: String(row._id?.specialization || "Unknown"),
+        transactions: toNumber(row.transactions),
+        revenue: toNumber(row.revenue),
+      })),
     },
   });
 }
@@ -113,9 +398,10 @@ export async function getAdminAppointments(rawQuery: Record<string, unknown>) {
   }
   if (paymentStatus !== "all") filter.paymentStatus = paymentStatus;
   if (search) {
+    const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     filter.$or = [
-      { appointmentId: { $regex: search, $options: "i" } },
-      { "payment.transactionId": { $regex: search, $options: "i" } },
+      { appointmentId: { $regex: escapedSearch, $options: "i" } },
+      { "payment.transactionId": { $regex: escapedSearch, $options: "i" } },
     ];
   }
   const appointments = await dbConnect<Document>(collections.APPOINTMENTS);
@@ -149,7 +435,7 @@ export async function listDoctorApprovals(rawQuery: Record<string, unknown>) {
   const page = Number(rawQuery.page || 1);
   const limit = Number(rawQuery.limit || 10);
   const safePage = Number.isFinite(page) && page > 0 ? page : 1;
-  const safeLimit = Number.isFinite(limit) && limit > 0 ? limit : 10;
+  const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.min(limit, 100) : 10;
   const doctors = await dbConnect<Document>(collections.DOCTORS);
   const filter = { approvalStatus: status };
   const [rows, total] = await Promise.all([

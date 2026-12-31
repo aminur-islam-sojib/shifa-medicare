@@ -21,6 +21,15 @@ const envSchema = z.object({
   CRON_SECRET: z.string().min(1).optional(),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
   RATE_LIMIT_MAX: z.coerce.number().int().positive().default(100),
+  GEMINI_API_KEY: z.string().min(1).optional(),
+  GEMINI_MODEL: z.string().min(1).optional(),
+  GOOGLE_MAPS_API_KEY: z.string().min(1).optional(),
+  OVERPASS_URL: z.string().url().optional(),
+  HOSPITALS_DEFAULT_RADIUS_M: z.coerce.number().int().positive().default(5000),
+  HOSPITALS_MAX_RADIUS_M: z.coerce.number().int().positive().default(20000),
+  HOSPITALS_CACHE_TTL_S: z.coerce.number().int().positive().default(600),
+  HOSPITALS_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
+  INTERNAL_API_SECRET: z.string().min(1).optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;

@@ -13,7 +13,10 @@ import { createAmbulanceRouter, createAdminAmbulanceRouter } from "./modules/amb
 import { createDoctorReportsRouter } from "./modules/doctor-reports/doctor-reports.routes.js";
 import { createAdminRouter } from "./modules/admin/admin.routes.js";
 import { createBlogRouter } from "./modules/blog/blog.routes.js";
+import { createChatRouter } from "./modules/chat/chat.routes.js";
 import { createContactRouter } from "./modules/contact/contact.routes.js";
+import { createGeocodeRouter } from "./modules/geocode/geocode.routes.js";
+import { createHospitalsRouter } from "./modules/hospitals/hospitals.routes.js";
 import { createDoctorProfileRouter } from "./modules/doctors/doctor-profile.routes.js";
 import { createDoctorsRouter } from "./modules/doctors/doctors.routes.js";
 import { createSlotsRouter } from "./modules/doctors/slots.routes.js";
@@ -82,7 +85,7 @@ export function createApp({
 
   app.use("/health", createHealthRouter(env));
   app.use("/api/health", createHealthRouter(env));
-  app.use("/api/auth", createAuthRouter(sendEmailFn));
+  app.use("/api/auth", createAuthRouter(sendEmailFn, env.INTERNAL_API_SECRET || env.NEXTAUTH_SECRET));
   app.use("/api/appointments", createAppointmentsRouter(auth));
   app.use("/api/payment", createPaymentRouter(auth, env));
   app.use("/api/video", createVideoRouter(auth, env));
@@ -91,24 +94,16 @@ export function createApp({
   app.use("/api/doctor/reports", createDoctorReportsRouter(auth));
   app.use("/api/admin", createAdminRouter(auth));
   app.use("/api/blogs", createBlogRouter());
+  app.use("/api/chat", createChatRouter(env));
   app.use("/api/contact", createContactRouter({ auth, sendEmailFn }));
+  app.use("/api/geocode", createGeocodeRouter(env));
+  app.use("/api/hospitals", createHospitalsRouter(env));
   app.use("/api/doctors", createDoctorsRouter(auth));
   app.use("/api/slots", createSlotsRouter());
   app.use("/api/doctor/profile", createDoctorProfileRouter(auth));
   app.use("/api/users/profile", createUsersProfileRouter(auth));
   app.use("/api/profile", createProfileRouter(auth));
 
-  // Role-check probe route for Phase 1 smoke verification of 401/403/200
-  app.get("/api/_server/me", auth.requireAuth, (req, res) => {
-    res.status(200).json({ ok: true, user: req.user });
-  });
-  app.get(
-    "/api/_server/admin-only",
-    auth.requireRole("admin"),
-    (req, res) => {
-      res.status(200).json({ ok: true, user: req.user });
-    },
-  );
 
   if (registerRoutes) {
     registerRoutes(app, auth);

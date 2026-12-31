@@ -85,6 +85,77 @@ export async function getDoctors(options: GetDoctorsOptions = {}) {
   };
 }
 
+export async function getDoctorById(doctorId: string) {
+  if (!doctorId) {
+    throw new HttpError(400, "Doctor ID is required");
+  }
+
+  if (!ObjectId.isValid(doctorId)) {
+    throw new HttpError(400, "Invalid Doctor ID format");
+  }
+
+  const doctorsCollection = await dbConnect(collections.DOCTORS);
+
+  const doctor = await doctorsCollection.findOne(
+    { _id: new ObjectId(doctorId) },
+    {
+      projection: {
+        fullName: 1,
+        email: 1,
+        role: 1,
+        phone: 1,
+        gender: 1,
+        age: 1,
+        address: 1,
+        profileImage: 1,
+        specialization: 1,
+        licenseNumber: 1,
+        experienceYears: 1,
+        status: 1,
+        isVerified: 1,
+        consultationFee: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    },
+  );
+
+  if (!doctor) {
+    throw new HttpError(404, "Doctor not found");
+  }
+
+  return {
+    _id: doctor._id.toString(),
+    fullName: doctor.fullName,
+    email: doctor.email,
+    role: doctor.role,
+    phone: doctor.phone,
+    gender: doctor.gender,
+    age: doctor.age,
+    address: {
+      street: doctor.address?.street ?? "",
+      city: doctor.address?.city ?? "",
+      country: doctor.address?.country ?? "",
+      zipCode: doctor.address?.zipCode ?? "",
+    },
+    profileImage:
+      typeof doctor.profileImage === "string" && doctor.profileImage.trim()
+        ? doctor.profileImage.trim()
+        : undefined,
+    specialization: doctor.specialization ?? undefined,
+    licenseNumber: doctor.licenseNumber ?? undefined,
+    experienceYears: doctor.experienceYears ?? undefined,
+    status: doctor.status,
+    isVerified: doctor.isVerified ?? false,
+    consultationFee:
+      typeof doctor.consultationFee === "number"
+        ? doctor.consultationFee
+        : undefined,
+    createdAt: doctor.createdAt instanceof Date ? doctor.createdAt.toISOString() : "",
+    updatedAt: doctor.updatedAt instanceof Date ? doctor.updatedAt.toISOString() : "",
+  };
+}
+
 export async function getDoctorAvailabilityByDoctorId(doctorId: string) {
   if (!doctorId || !ObjectId.isValid(doctorId)) {
     throw new HttpError(400, "Invalid doctorId");

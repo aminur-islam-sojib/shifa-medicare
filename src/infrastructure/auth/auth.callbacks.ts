@@ -1,7 +1,33 @@
-import {
-  createOAuthUser,
-  findUserByEmail,
-} from "@/infrastructure/lib/legacy/user.service";
+import { serverApiFetch, ServerApiError } from "@/infrastructure/lib/server-api";
+
+type InternalAuthUser = {
+  id: string;
+  email: string;
+  fullName: string | null;
+  role: string;
+  profileCompleted: boolean;
+  doctorId: string | null;
+  profileImage: string | null;
+  provider: string;
+};
+
+function getInternalHeaders(): Record<string, string> {
+  const secret = process.env.INTERNAL_API_SECRET || process.env.NEXTAUTH_SECRET || "";
+  return { "x-internal-secret": secret };
+}
+
+async function fetchUserByEmail(email: string): Promise<InternalAuthUser | null> {
+  const res = await serverApiFetch<{ user: InternalAuthUser | null }>(
+    "/api/auth/internal/user-by-email",
+    {
+      method: "POST",
+      forwardCookies: false,
+      headers: getInternalHeaders(),
+      body: JSON.stringify({ email }),
+    },
+  );
+  return res.user;
+}
 
 export const callbacks = {
   async jwt({ token, user }: any) {
@@ -17,16 +43,19 @@ export const callbacks = {
 
     if (!token.email) return token;
 
-    const dbUser = await findUserByEmail(token.email.toLowerCase());
+    try {
+      const dbUser = await fetchUserByEmail(token.email.toLowerCase());
+      if (!dbUser) return token;
 
-    if (!dbUser) return token;
-
-    token.id = dbUser._id.toString();
-    token.role = dbUser.role;
-    token.profileCompleted = dbUser.profileCompleted;
-    token.doctorId = dbUser.doctorId?.toString?.() || null;
-    token.name = dbUser.fullName || token.name;
-    token.picture = dbUser.profileImage || token.picture;
+      token.id = dbUser.id;
+      token.role = dbUser.role;
+      token.profileCompleted = dbUser.profileCompleted;
+      token.doctorId = dbUser.doctorId || null;
+      token.name = dbUser.fullName || token.name;
+      token.picture = dbUser.profileImage || token.picture;
+    } catch {
+      // Keep existing token claims if the API server is momentarily unreachable.
+    }
 
     return token;
   },
@@ -48,23 +77,24 @@ export const callbacks = {
     if (account?.provider !== "google") return true;
     if (!user.email) return false;
 
-    const email = user.email.toLowerCase();
-    const existingUser = await findUserByEmail(email);
-
-    if (!existingUser) {
-      await createOAuthUser({
-        fullName: user.name,
-        email,
-        profileImage: user.image,
-        role: "patient",
-        provider: "google",
+    try {
+      await serverApiFetch("/api/auth/internal/oauth-user", {
+        method: "POST",
+        forwardCookies: false,
+        headers: getInternalHeaders(),
+        body: JSON.stringify({
+          fullName: user.name,
+          email: user.email.toLowerCase(),
+          profileImage: user.image,
+          provider: "google",
+        }),
       });
-    } else if (existingUser.provider !== "google") {
-      throw new Error(
-        "This email is already registered using email/password login.",
-      );
+      return true;
+    } catch (error) {
+      if (error instanceof ServerApiError && error.status === 409) {
+        throw new Error(error.message);
+      }
+      throw error;
     }
-
-    return true;
   },
 };

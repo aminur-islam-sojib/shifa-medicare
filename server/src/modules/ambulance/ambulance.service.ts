@@ -215,10 +215,13 @@ export async function updateLocation(userId: string, raw: unknown) {
   );
   if (parsed.bookingId) {
     const bookings = await dbConnect<Document>(collections.AMBULANCE_BOOKINGS);
-    await bookings.updateOne(
-      { _id: oid(parsed.bookingId) },
+    const bookingUpdate = await bookings.updateOne(
+      { _id: oid(parsed.bookingId), assignedProviderId: provider._id },
       { $set: { tracking: { lastProviderLocation: parsed.currentLocation, lastLocationAt: now }, updatedAt: now } },
     );
+    if (bookingUpdate.matchedCount === 0) {
+      throw new HttpError(403, "Booking is not assigned to this provider");
+    }
   }
   const events = await dbConnect<Document>(collections.AMBULANCE_LOCATION_EVENTS);
   await events.insertOne({

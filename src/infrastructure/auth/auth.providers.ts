@@ -1,6 +1,21 @@
 import CredentialsProvider from "next-auth/providers/credentials";
 import GoogleProvider from "next-auth/providers/google";
-import { loginWithCredentials } from "@/modules/auth/auth.service";
+import { serverApiFetch, ServerApiError } from "@/infrastructure/lib/server-api";
+
+type InternalAuthUser = {
+  id: string;
+  email: string;
+  fullName: string | null;
+  role: string;
+  profileCompleted: boolean;
+  doctorId: string | null;
+  profileImage: string | null;
+};
+
+function getInternalHeaders(): Record<string, string> {
+  const secret = process.env.INTERNAL_API_SECRET || process.env.NEXTAUTH_SECRET || "";
+  return { "x-internal-secret": secret };
+}
 
 export const providers = [
   CredentialsProvider({
@@ -15,18 +30,37 @@ export const providers = [
         throw new Error(JSON.stringify({ code: "INVALID_CREDENTIALS" }));
       }
 
-      const user = await loginWithCredentials(
-        credentials.email,
-        credentials.password,
-      );
+      try {
+        const res = await serverApiFetch<{ user: InternalAuthUser }>(
+          "/api/auth/internal/credentials",
+          {
+            method: "POST",
+            forwardCookies: false,
+            headers: getInternalHeaders(),
+            body: JSON.stringify({
+              email: credentials.email,
+              password: credentials.password,
+            }),
+          },
+        );
 
-      return {
-        id: user._id.toString(),
-        email: user.email,
-        name: user.fullName,
-        role: user.role,
-        profileCompleted: user.profileCompleted,
-      };
+        const user = res.user;
+        return {
+          id: user.id,
+          email: user.email,
+          name: user.fullName || undefined,
+          role: user.role,
+          profileCompleted: user.profileCompleted,
+          doctorId: user.doctorId,
+          image: user.profileImage || undefined,
+        };
+      } catch (error) {
+        if (error instanceof ServerApiError && error.data && typeof error.data === "object") {
+          const code = (error.data as { code?: string }).code || "INVALID_CREDENTIALS";
+          throw new Error(JSON.stringify({ code }));
+        }
+        throw new Error(JSON.stringify({ code: "INVALID_CREDENTIALS" }));
+      }
     },
   }),
 
