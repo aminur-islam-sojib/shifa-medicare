@@ -1,0 +1,16 @@
+{
+  "pages": {},
+  "app": {
+    "[project]/apps/web/src/app/(protected)/dashboard/patient/page": [
+      "static/media/caa3a2e1cccd8315-s.p.3b6cae6d.woff2",
+      "static/media/797e433ab948586e-s.p.29207c2f.woff2",
+      "static/media/83afe278b6a6bb3c-s.p.db206357.woff2",
+      "static/media/1f95d4beca86b0f6-s.p.55651a95.woff2",
+      "static/media/34478e929f11203a-s.p.2014d99e.woff2",
+      "static/media/d62a86ea65eb628c-s.p.a70fa046.woff2",
+      "static/media/7ca7a04daf1e7f98-s.p.4c5efc22.woff2"
+    ]
+  },
+  "appUsingSizeAdjust": true,
+  "pagesUsingSizeAdjust": false
+}

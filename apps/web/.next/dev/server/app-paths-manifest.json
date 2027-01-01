@@ -1,0 +1,4 @@
+{
+  "/(protected)/dashboard/patient/page": "app/(protected)/dashboard/patient/page.js",
+  "/api/auth/[...nextauth]/route": "app/api/auth/[...nextauth]/route.js"
+}

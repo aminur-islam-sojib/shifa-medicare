@@ -1,0 +1,3 @@
+{
+  "/(protected)/dashboard/patient/page": "app/(protected)/dashboard/patient/page.js"
+}

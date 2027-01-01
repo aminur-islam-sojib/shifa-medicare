@@ -37,7 +37,7 @@ services:
       PORT: 4000
       DATABASE_URL: postgresql://${POSTGRES_USER:-shifa}:${POSTGRES_PASSWORD:-shifa_dev_password}@postgres:5432/${POSTGRES_DB:-shifa_medicare}
       NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:-dev_nextauth_secret_change_me}
-      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000,http://localhost:3001}
     ports:
       - "${API_PORT:-4000}:4000"
 
