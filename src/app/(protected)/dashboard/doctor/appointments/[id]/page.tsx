@@ -5,8 +5,12 @@ type PageProps = {
   params: Promise<{ id: string }> | { id: string };
 };
 
-function isLikelyObjectId(value: string) {
-  return /^[a-fA-F0-9]{24}$/.test(value);
+function isValidAppointmentId(value: string) {
+  return (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      value,
+    ) || /^[a-fA-F0-9]{24}$/.test(value)
+  );
 }
 
 export default async function DoctorAppointmentDetailPage({
@@ -19,7 +23,7 @@ export default async function DoctorAppointmentDetailPage({
 
   const id = String(resolved?.id || "");
 
-  if (!isLikelyObjectId(id)) {
+  if (!isValidAppointmentId(id)) {
     notFound();
   }
 

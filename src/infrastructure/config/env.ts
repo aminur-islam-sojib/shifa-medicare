@@ -5,8 +5,8 @@ import { z } from "zod";
  */
 const envSchema = z.object({
   // Database
-  MONGO_URI: z.string().min(1, "MONGO_URI is required"),
-  DB_NAME: z.string().min(1, "DB_NAME is required"),
+  MONGO_URI: z.string().min(1).optional(),
+  DB_NAME: z.string().min(1).optional(),
 
   // Auth
   NEXTAUTH_SECRET: z.string().min(1, "NEXTAUTH_SECRET is required"),
