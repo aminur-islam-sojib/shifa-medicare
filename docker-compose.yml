@@ -11,7 +11,7 @@ services:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
-      - ./server/src/db/migrations/0000_initial_postgis.sql:/docker-entrypoint-initdb.d/0000_initial_postgis.sql:ro
+      - ./apps/server/src/db/migrations/0000_initial_postgis.sql:/docker-entrypoint-initdb.d/0000_initial_postgis.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-shifa} -d ${POSTGRES_DB:-shifa_medicare}"]
       interval: 5s
@@ -21,7 +21,7 @@ services:
   server:
     profiles: ["app"]
     build:
-      context: ./server
+      context: ./apps/server
       dockerfile: Dockerfile
     container_name: shifa-server
     restart: unless-stopped
@@ -29,7 +29,7 @@ services:
       postgres:
         condition: service_healthy
     env_file:
-      - path: ./server/.env
+      - path: ./apps/server/.env
         required: false
     environment:
       NODE_ENV: ${NODE_ENV:-development}
@@ -37,7 +37,7 @@ services:
       PORT: 4000
       DATABASE_URL: postgresql://${POSTGRES_USER:-shifa}:${POSTGRES_PASSWORD:-shifa_dev_password}@postgres:5432/${POSTGRES_DB:-shifa_medicare}
       NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:-dev_nextauth_secret_change_me}
-      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000,http://localhost:3001}
     ports:
       - "${API_PORT:-4000}:4000"
 

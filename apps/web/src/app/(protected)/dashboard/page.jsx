@@ -25,6 +25,10 @@ export default async function DashboardPage() {
     redirect("/dashboard/admin");
   }
 
+  if (role === "ambulance_provider") {
+    redirect("/dashboard/ambulance-provider");
+  }
+
    
   redirect("/dashboard/profile");
 }

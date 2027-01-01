@@ -51,3 +51,11 @@ lpt*
 temp_auto_push.bat
 temp_interactive_push.bat
 .env*
+
+# monorepo build outputs & dependencies
+node_modules/
+.next/
+dist/
+out/
+build/
+coverage/

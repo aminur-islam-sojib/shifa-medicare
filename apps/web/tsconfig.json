@@ -2,18 +2,16 @@
   "compilerOptions": {
     "target": "ES2017",
     "lib": ["dom", "dom.iterable", "esnext"],
-    "allowJs": true, // Include JS/JSX files
+    "allowJs": true,
     "skipLibCheck": true,
     "strict": false,
     "noEmit": true,
     "incremental": true,
     "module": "esnext",
-    "esModuleInterop": true,
-    "moduleResolution": "node",
+    "moduleResolution": "bundler",
     "resolveJsonModule": true,
     "isolatedModules": true,
     "jsx": "react-jsx",
-    "baseUrl": ".", // Root of your project
     "paths": {
       "@/*": ["./src/*"],
       "@/modules/*": ["./src/modules/*"],
@@ -33,7 +31,7 @@
     ]
   },
   "include": [
-    "src/**/*", // All JS/TS/TSX files in src
+    "src/**/*",
     "**/*.ts",
     "**/*.tsx",
     "**/*.js",
@@ -41,5 +39,5 @@
     ".next/types/**/*.ts",
     ".next/dev/types/**/*.ts"
   ],
-  "exclude": ["node_modules", "server"]
+  "exclude": ["node_modules", ".next"]
 }
