@@ -1,4 +1,4 @@
-import Image from "next/image";
+import { BrandLogo } from "@shifa/ui/logo";
 import Link from "next/link";
 import { webHref } from "@/lib/urls";
 
@@ -14,17 +14,8 @@ export function Navbar() {
   return (
     <header className="sticky top-0 z-40 border-b border-slate-200/80 bg-white/90 backdrop-blur">
       <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3 sm:px-6">
-        <Link href="/" className="flex items-center gap-2.5">
-          <Image
-            src="/shifa_logo.png"
-            alt="Shifa Medicare"
-            width={36}
-            height={36}
-            className="rounded-lg"
-          />
-          <span className="text-lg font-extrabold tracking-tight text-slate-900">
-            SHIFA <span className="text-[#0f4c81]">Medicare</span>
-          </span>
+        <Link href="/">
+          <BrandLogo />
         </Link>
 
         <nav className="hidden items-center gap-6 md:flex">

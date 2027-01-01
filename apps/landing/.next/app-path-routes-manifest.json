@@ -1,0 +1,9 @@
+{
+  "/_global-error/page": "/_global-error",
+  "/_not-found/page": "/_not-found",
+  "/about/page": "/about",
+  "/blogs/page": "/blogs",
+  "/contact/page": "/contact",
+  "/doctors/page": "/doctors",
+  "/page": "/"
+}
