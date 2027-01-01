@@ -1,7 +1,11 @@
 {
   "compilerOptions": {
     "target": "ES2017",
-    "lib": ["dom", "dom.iterable", "esnext"],
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "esnext"
+    ],
     "allowJs": true,
     "skipLibCheck": true,
     "strict": false,
@@ -13,22 +17,43 @@
     "isolatedModules": true,
     "jsx": "react-jsx",
     "paths": {
-      "@/*": ["./src/*"],
-      "@/modules/*": ["./src/modules/*"],
-      "@/features/*": ["./src/modules/*"],
-      "@/infrastructure/*": ["./src/infrastructure/*"],
-      "@/shared/*": ["./src/shared/*"],
-      "ui/*": ["./src/shared/ui/*"],
-      "components/*": ["./src/components/*"],
-      "lib/*": ["./src/infrastructure/lib/legacy/*"],
-      "hooks/*": ["./src/infrastructure/hooks/*"],
-      "types/*": ["./src/types/*"]
+      "@/*": [
+        "./src/*"
+      ],
+      "@/modules/*": [
+        "./src/modules/*"
+      ],
+      "@/features/*": [
+        "./src/modules/*"
+      ],
+      "@/infrastructure/*": [
+        "./src/infrastructure/*"
+      ],
+      "@/shared/*": [
+        "./src/shared/*"
+      ],
+      "ui/*": [
+        "./src/shared/ui/*"
+      ],
+      "components/*": [
+        "./src/components/*"
+      ],
+      "lib/*": [
+        "./src/infrastructure/lib/legacy/*"
+      ],
+      "hooks/*": [
+        "./src/infrastructure/hooks/*"
+      ],
+      "types/*": [
+        "./src/types/*"
+      ]
     },
     "plugins": [
       {
         "name": "next"
       }
-    ]
+    ],
+    "esModuleInterop": true
   },
   "include": [
     "src/**/*",
@@ -39,5 +64,8 @@
     ".next/types/**/*.ts",
     ".next/dev/types/**/*.ts"
   ],
-  "exclude": ["node_modules", ".next"]
+  "exclude": [
+    "node_modules",
+    ".next"
+  ]
 }
