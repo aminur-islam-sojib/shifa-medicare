@@ -6,7 +6,7 @@ type InternalAuthUser = {
   id: string;
   email: string;
   fullName: string | null;
-  role: string;
+  role: "patient" | "doctor" | "admin" | "ambulance_provider";
   profileCompleted: boolean;
   doctorId: string | null;
   profileImage: string | null;
