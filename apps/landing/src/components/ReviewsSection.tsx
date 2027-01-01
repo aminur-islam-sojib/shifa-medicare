@@ -99,7 +99,7 @@ export function ReviewsSection() {
   return (
     <section
       id="reviews"
-      className="relative overflow-hidden bg-gradient-to-b from-[#f8fbff] via-[#eef6ff]/70 to-[#ffffff] py-20 sm:py-24"
+      className="relative overflow-hidden bg-linear-to-b from-[#f8fbff] via-[#eef6ff]/70 to-[#ffffff] py-20 sm:py-24"
     >
       {/* Diagonal Layered Light-Blue Wave Artwork */}
       <svg
@@ -124,9 +124,9 @@ export function ReviewsSection() {
         {/* Centered Header */}
         <div className="mx-auto max-w-2xl text-center">
           <p className="inline-flex items-center gap-3 text-xs font-extrabold uppercase tracking-[0.18em] text-[#0b63f6]">
-            <span className="h-[2px] w-6 rounded-full bg-[#0b63f6]" />
+            <span className="h-0.5 w-6 rounded-full bg-[#0b63f6]" />
             Reviews
-            <span className="h-[2px] w-6 rounded-full bg-[#0b63f6]" />
+            <span className="h-0.5 w-6 rounded-full bg-[#0b63f6]" />
           </p>
           <h2 className="mt-3 text-3xl font-extrabold tracking-tight text-[#062963] sm:text-4xl">
             Trusted By <span className="text-[#0b63f6]">Families</span>
@@ -169,7 +169,7 @@ export function ReviewsSection() {
 
               <div className="mt-6 flex items-center gap-3">
                 <div
-                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br ${review.tone} text-xs font-extrabold text-white shadow-sm ring-2 ring-[#eef5ff]`}
+                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-linear-to-br ${review.tone} text-xs font-extrabold text-white shadow-sm ring-2 ring-[#eef5ff]`}
                 >
                   {review.initials}
                 </div>
